@@ -32,9 +32,14 @@ fast: runq.c
 openmp: runq.c
 	$(CC) -Ofast -fopenmp -march=native -D_FILE_OFFSET_BITS=64 runq.c  -lm  -o runq
 
+# tuned for recent Intel x86-64 CPUs (AVX2/FMA/OpenMP), including i7-14700
+.PHONY: intel
+intel: runq.c
+	$(CC) -Ofast -fopenmp -mavx2 -mfma -D_FILE_OFFSET_BITS=64 runq.c -lm -o runq
+
 .PHONY: win64
 win64:
-	x86_64-w64-mingw32-gcc -Ofast -D_WIN32 -D_FILE_OFFSET_BITS=64 -o runq.exe -I. runq.c win.c
+	x86_64-w64-mingw32-gcc -Ofast -mavx2 -fopenmp -D_WIN32 -D_FILE_OFFSET_BITS=64 -o runq.exe -I. runq.c win.c
 
 # compiles with gnu99 standard flags for amazon linux, coreos, etc. compatibility
 .PHONY: gnu

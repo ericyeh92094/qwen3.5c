@@ -7,6 +7,13 @@
 #include <math.h>
 #include <string.h>
 #include <fcntl.h>
+#include <limits.h>
+#ifdef _OPENMP
+    #include <omp.h>
+#endif
+#if defined(__AVX2__) || defined(_M_AVX2)
+    #include <immintrin.h>
+#endif
 #if defined _WIN32
     #include "win.h"
 #else
@@ -17,9 +24,6 @@
 // ----------------------------------------------------------------------------
 // Globals
 int GS = 0; // group size global for quantization of the weights
-
-// Maximum input prompt buffer size
-#define PROMPT_BUFFER_SIZE 32768
 
 // ----------------------------------------------------------------------------
 // Transformer model
@@ -37,6 +41,18 @@ typedef struct {
     int head_dim; // head dimension
     int shared_classifier; // 1 if wcls == p_tokens
     int group_size; // quantization group size (export.py uses 64)
+    int n_full_layers; // version 2: number of full-attention layers
+    int n_linear_layers; // version 2: number of gated-delta layers
+    int linear_n_key_heads;
+    int linear_n_value_heads;
+    int linear_key_head_dim;
+    int linear_value_head_dim;
+    int linear_conv_kernel_dim;
+    int rope_dim;
+    int rope_theta;
+    int zero_centered_norm;
+    unsigned int full_attention_mask;
+    unsigned int reserved;
 } Config;
 
 typedef struct {
@@ -59,6 +75,16 @@ typedef struct {
     // QK-RMSNorm for Qwen3
     float *q_norm_weights;
     float *k_norm_weights;
+    // Qwen3.5 gated delta-net weights
+    QuantizedTensor *linear_qkv;
+    QuantizedTensor *linear_z;
+    QuantizedTensor *linear_b;
+    QuantizedTensor *linear_a;
+    QuantizedTensor *linear_conv;
+    QuantizedTensor *linear_out;
+    float *linear_A_log;
+    float *linear_dt_bias;
+    float *linear_norm_weights;
     // weights for ffn
     QuantizedTensor *w1; // (layer, hidden_dim, dim)
     QuantizedTensor *w2; // (layer, dim, hidden_dim)
@@ -78,6 +104,7 @@ typedef struct {
     QuantizedTensor xq; // quantized x (dim,)
     QuantizedTensor hq; // quantized hb (hidden_dim,)
     float *q; // query (dim,)
+    float *k_full; // output of K projection (kv_dim,)
     float *k; // key (dim,)
     float *v; // value (dim,)
     float *att; // buffer for scores/attention values (n_heads, seq_len)
@@ -85,6 +112,17 @@ typedef struct {
     // kv cache
     float *key_cache;   // (layer, seq_len, dim)
     float *value_cache; // (layer, seq_len, dim)
+    // Qwen3.5 full-attention output gate and linear-attention recurrent state
+    float *q_gate;
+    float *linear_qkv;
+    float *linear_z;
+    float *linear_b;
+    float *linear_a;
+    float *linear_conv_state;
+    float *linear_recurrent_state;
+    float *rope_cos;
+    float *rope_sin;
+    float attention_scale;
 } RunState;
 
 typedef struct {
@@ -95,10 +133,49 @@ typedef struct {
     ssize_t file_size; // size of the checkpoint file in bytes
 } Transformer;
 
+typedef struct {
+    double start_time;
+    double first_token_time;
+    double prefill_end_time;
+    int prompt_tokens;
+    int generated_tokens;
+} InferenceStats;
+
+double seconds_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1000000000.0;
+}
+
+void print_inference_stats(InferenceStats *stats) {
+    double end = seconds_now();
+    double elapsed = end - stats->start_time;
+    double prefill = stats->prefill_end_time - stats->start_time;
+    double ttft = stats->first_token_time > 0.0
+        ? stats->first_token_time - stats->start_time : 0.0;
+    double decode_elapsed = stats->first_token_time > 0.0
+        ? end - stats->first_token_time : 0.0;
+    double prompt_tps = prefill > 0.0 ? stats->prompt_tokens / prefill : 0.0;
+    double decode_tps = decode_elapsed > 0.0
+        ? stats->generated_tokens / decode_elapsed : 0.0;
+    double total_tps = elapsed > 0.0
+        ? (stats->prompt_tokens + stats->generated_tokens) / elapsed : 0.0;
+
+    fprintf(stderr,
+        "\n[inference] prompt=%d generated=%d elapsed=%.3fs prefill=%.3fs "
+        "prompt_tok/s=%.2f ttft=%.3fs decode_tok/s=%.2f total_tok/s=%.2f\n",
+        stats->prompt_tokens, stats->generated_tokens, elapsed, prefill,
+        prompt_tps, ttft, decode_tps, total_tps);
+}
+
 void malloc_run_state(RunState* s, Config *p) {
     // we calloc instead of malloc to keep valgrind happy
     int all_heads_dim = p->n_heads * p->head_dim;
     int kv_dim = p->n_kv_heads * p->head_dim;
+    int linear_heads = p->linear_n_value_heads;
+    int linear_conv_dim = 2 * p->linear_n_key_heads * p->linear_key_head_dim
+        + linear_heads * p->linear_value_head_dim;
+    int linear_value_dim = linear_heads * p->linear_value_head_dim;
 
     s->x = calloc(p->dim, sizeof(float));
     s->xb = calloc(all_heads_dim, sizeof(float));
@@ -106,16 +183,51 @@ void malloc_run_state(RunState* s, Config *p) {
     s->hb2 = calloc(p->hidden_dim, sizeof(float));
     s->xq = (QuantizedTensor) { .q = calloc(all_heads_dim, sizeof(int8_t)), .s = calloc(all_heads_dim / GS, sizeof(float)) };
     s->hq = (QuantizedTensor) { .q = calloc(p->hidden_dim, sizeof(int8_t)), .s = calloc(p->hidden_dim / GS, sizeof(float)) };
-    s->q = calloc(all_heads_dim, sizeof(float));
+    s->q = calloc(p->version == 2 ? all_heads_dim * 2 : all_heads_dim, sizeof(float));
+    s->k_full = calloc(kv_dim, sizeof(float));
     s->att = calloc(p->n_heads * p->seq_len, sizeof(float));
     s->logits = calloc(p->vocab_size, sizeof(float));
-    s->key_cache = calloc(p->n_layers * (uint64_t)p->seq_len * kv_dim, sizeof(float));
-    s->value_cache = calloc(p->n_layers * (uint64_t)p->seq_len * kv_dim, sizeof(float));
+    int cache_layers = p->version == 2 ? p->n_full_layers : p->n_layers;
+    s->key_cache = calloc(cache_layers * (uint64_t)p->seq_len * kv_dim, sizeof(float));
+    s->value_cache = calloc(cache_layers * (uint64_t)p->seq_len * kv_dim, sizeof(float));
+    int rotary_dim = p->version == 2 ? p->rope_dim : p->head_dim;
+    int rotary_half = rotary_dim / 2;
+    s->rope_cos = calloc((uint64_t)p->seq_len * rotary_half, sizeof(float));
+    s->rope_sin = calloc((uint64_t)p->seq_len * rotary_half, sizeof(float));
+    s->attention_scale = 1.0f / sqrtf((float)p->head_dim);
+    if (p->version == 2) {
+        s->q_gate = calloc(all_heads_dim, sizeof(float));
+        s->linear_qkv = calloc(linear_conv_dim, sizeof(float));
+        s->linear_z = calloc(linear_value_dim, sizeof(float));
+        s->linear_b = calloc(linear_heads, sizeof(float));
+        s->linear_a = calloc(linear_heads, sizeof(float));
+        s->linear_conv_state = calloc(
+            p->n_linear_layers * (uint64_t)linear_conv_dim * (p->linear_conv_kernel_dim - 1),
+            sizeof(float));
+        s->linear_recurrent_state = calloc(
+            p->n_linear_layers * (uint64_t)linear_heads * p->linear_key_head_dim * p->linear_value_head_dim,
+            sizeof(float));
+    }
 
     // ensure all mallocs went fine
-    if (!s->x || !s->xb || !s->hb || !s->hb2 || !s->q || !s->att || !s->logits || !s->key_cache || !s->value_cache) {
+    if (!s->x || !s->xb || !s->hb || !s->hb2 || !s->q || !s->k_full || !s->att ||
+        !s->logits || !s->key_cache || !s->value_cache ||
+        !s->rope_cos || !s->rope_sin ||
+        (p->version == 2 && (!s->q_gate || !s->linear_qkv || !s->linear_z ||
+        !s->linear_b || !s->linear_a || !s->linear_conv_state || !s->linear_recurrent_state))) {
         fprintf(stderr, "malloc failed!\n");
         exit(EXIT_FAILURE);
+    }
+
+    float rope_theta = p->version == 2 ? (float)p->rope_theta : 1000000.0f;
+    for (int pos = 0; pos < p->seq_len; pos++) {
+        float *cos_values = s->rope_cos + (uint64_t)pos * rotary_half;
+        float *sin_values = s->rope_sin + (uint64_t)pos * rotary_half;
+        for (int j = 0; j < rotary_half; j++) {
+            float freq = powf(rope_theta, -(float)j * 2.0f / rotary_dim);
+            cos_values[j] = cosf(pos * freq);
+            sin_values[j] = sinf(pos * freq);
+        }
     }
 }
 
@@ -129,10 +241,20 @@ void free_run_state(RunState* s) {
     free(s->hq.q);
     free(s->hq.s);
     free(s->q);
+    free(s->k_full);
     free(s->att);
     free(s->logits);
     free(s->key_cache);
     free(s->value_cache);
+    free(s->q_gate);
+    free(s->linear_qkv);
+    free(s->linear_z);
+    free(s->linear_b);
+    free(s->linear_a);
+    free(s->linear_conv_state);
+    free(s->linear_recurrent_state);
+    free(s->rope_cos);
+    free(s->rope_sin);
 }
 
 // ----------------------------------------------------------------------------
@@ -154,7 +276,7 @@ void quantize(QuantizedTensor *qx, float *x, int n) {
         }
 
         // calculate and write the scaling factor
-        float scale = wmax / 127.0f;
+        float scale = wmax == 0.0f ? 1.0f : wmax / 127.0f;
         qx->s[group] = scale;
 
         // calculate and write the quantized values
@@ -192,21 +314,47 @@ void memory_map_weights(TransformerWeights *w, Config *p, void *ptr) {
     w->rms_final_weight = fptr;
     fptr += p->dim;
     w->q_norm_weights = fptr;
-    fptr += p->n_layers * p->head_dim;
+    fptr += (p->version == 1 ? p->n_layers : p->n_full_layers) * p->head_dim;
     w->k_norm_weights = fptr;
-    fptr += p->n_layers * p->head_dim;
+    fptr += (p->version == 1 ? p->n_layers : p->n_full_layers) * p->head_dim;
+
+    if (p->version == 2) {
+        w->linear_A_log = fptr;
+        fptr += p->n_linear_layers * p->linear_n_value_heads;
+        w->linear_dt_bias = fptr;
+        fptr += p->n_linear_layers * p->linear_n_value_heads;
+        w->linear_norm_weights = fptr;
+        fptr += p->n_linear_layers * p->linear_value_head_dim;
+    }
 
     // now read all the quantized weights
     ptr = (void *)fptr; // now cast the pointer back to void*
     w->q_tokens = init_quantized_tensors(&ptr, 1, p->vocab_size * p->dim);
-    // dequantize token embedding table
-    w->token_embedding_table = malloc(p->vocab_size * p->dim * sizeof(float));
-    dequantize(w->q_tokens, w->token_embedding_table, p->vocab_size * p->dim);
+    w->token_embedding_table = NULL;
 
-    w->wq = init_quantized_tensors(&ptr, p->n_layers, p->dim * (p->n_heads * p->head_dim));
-    w->wk = init_quantized_tensors(&ptr, p->n_layers, p->dim * (p->n_kv_heads * p->head_dim));
-    w->wv = init_quantized_tensors(&ptr, p->n_layers, p->dim * (p->n_kv_heads * p->head_dim));
-    w->wo = init_quantized_tensors(&ptr, p->n_layers, (p->n_heads * p->head_dim) * p->dim);
+    if (p->version == 1) {
+        w->wq = init_quantized_tensors(&ptr, p->n_layers, p->dim * (p->n_heads * p->head_dim));
+        w->wk = init_quantized_tensors(&ptr, p->n_layers, p->dim * (p->n_kv_heads * p->head_dim));
+        w->wv = init_quantized_tensors(&ptr, p->n_layers, p->dim * (p->n_kv_heads * p->head_dim));
+        w->wo = init_quantized_tensors(&ptr, p->n_layers, (p->n_heads * p->head_dim) * p->dim);
+    } else {
+        int linear_conv_dim = 2 * p->linear_n_key_heads * p->linear_key_head_dim
+            + p->linear_n_value_heads * p->linear_value_head_dim;
+        w->wq = init_quantized_tensors(&ptr, p->n_full_layers, p->dim * (p->n_heads * p->head_dim * 2));
+        w->wk = init_quantized_tensors(&ptr, p->n_full_layers, p->dim * (p->n_kv_heads * p->head_dim));
+        w->wv = init_quantized_tensors(&ptr, p->n_full_layers, p->dim * (p->n_kv_heads * p->head_dim));
+        w->wo = init_quantized_tensors(&ptr, p->n_full_layers, (p->n_heads * p->head_dim) * p->dim);
+        w->linear_qkv = init_quantized_tensors(&ptr, p->n_linear_layers, p->dim * linear_conv_dim);
+        w->linear_z = init_quantized_tensors(
+            &ptr, p->n_linear_layers, p->dim * (p->linear_n_value_heads * p->linear_value_head_dim));
+        w->linear_b = init_quantized_tensors(&ptr, p->n_linear_layers, p->dim * p->linear_n_value_heads);
+        w->linear_a = init_quantized_tensors(&ptr, p->n_linear_layers, p->dim * p->linear_n_value_heads);
+        w->linear_conv = init_quantized_tensors(
+            &ptr, p->n_linear_layers, linear_conv_dim * p->linear_conv_kernel_dim);
+        w->linear_out = init_quantized_tensors(
+            &ptr, p->n_linear_layers,
+            (p->linear_n_value_heads * p->linear_value_head_dim) * p->dim);
+    }
 
     w->w1 = init_quantized_tensors(&ptr, p->n_layers, p->dim * p->hidden_dim);
     w->w2 = init_quantized_tensors(&ptr, p->n_layers, p->hidden_dim * p->dim);
@@ -235,7 +383,30 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights* weigh
 
     memcpy(config, *data, sizeof(Config));
     if (config->magic_number != 0x616a6331) { fprintf(stderr, "File %s is not a qwen3.c checkpoint\n", checkpoint); exit(EXIT_FAILURE); }
-    if (config->version != 1) { fprintf(stderr, "Checkpoint %s is version %d, need version 1\n", checkpoint, config->version); exit(EXIT_FAILURE); }
+    if (config->version != 1 && config->version != 2) {
+        fprintf(stderr, "Checkpoint %s is version %d; this runtime supports versions 1 and 2\n",
+                checkpoint, config->version);
+        exit(EXIT_FAILURE);
+    }
+    if (config->dim <= 0 || config->n_layers <= 0 || config->vocab_size <= 0 ||
+        config->group_size <= 0 || config->dim % config->group_size != 0 ||
+        config->head_dim <= 0 || config->n_heads <= 0 || config->n_kv_heads <= 0) {
+        fprintf(stderr, "Checkpoint %s has invalid model dimensions\n", checkpoint);
+        exit(EXIT_FAILURE);
+    }
+    if (config->version == 2 &&
+        (config->n_full_layers <= 0 || config->n_linear_layers <= 0 ||
+         config->n_full_layers + config->n_linear_layers != config->n_layers ||
+         config->n_layers > 32 || config->linear_n_key_heads <= 0 ||
+         config->linear_n_value_heads <= 0 ||
+         config->linear_n_value_heads % config->linear_n_key_heads != 0 ||
+         config->linear_key_head_dim <= 0 || config->linear_value_head_dim <= 0 ||
+         config->linear_conv_kernel_dim < 2 ||
+         config->rope_dim <= 0 || config->rope_dim > config->head_dim ||
+         config->rope_dim % 2 != 0)) {
+        fprintf(stderr, "Checkpoint %s has invalid Qwen3.5 dimensions\n", checkpoint);
+        exit(EXIT_FAILURE);
+    }
 
     if (ctx_length != 0 && ctx_length <= config->seq_len)
         config->seq_len = ctx_length;
@@ -247,6 +418,8 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights* weigh
 }
 
 void build_transformer(Transformer *t, char *checkpoint_path, int ctx_length) {
+    memset(t, 0, sizeof(Transformer));
+    t->data = MAP_FAILED;
     // read in the Config and the Weights from the checkpoint
     read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->data, &t->file_size, ctx_length);
     // allocate the RunState buffers
@@ -264,6 +437,12 @@ void free_transformer(Transformer *t) {
     free(t->weights.w1);
     free(t->weights.w2);
     free(t->weights.w3);
+    free(t->weights.linear_qkv);
+    free(t->weights.linear_z);
+    free(t->weights.linear_b);
+    free(t->weights.linear_a);
+    free(t->weights.linear_conv);
+    free(t->weights.linear_out);
     if(t->weights.wcls != t->weights.q_tokens) free(t->weights.wcls);
     // close the memory mapping
     if (t->data != MAP_FAILED) munmap(t->data, t->file_size);
@@ -274,22 +453,22 @@ void free_transformer(Transformer *t) {
 // ----------------------------------------------------------------------------
 // neural net blocks; the dynamics of the Transformer
 
-void rmsnorm(float *o, float *x, float *weight, int size) {
+void rmsnorm(float *o, float *x, float *weight, int size, float eps, int zero_centered) {
     // calculate sum of squares
     float ss = 0;
     for (int j = 0; j < size; j++)
         ss += x[j] * x[j];
 
-    ss = 1.0f / sqrtf((ss / size) + 1e-6f);
+    ss = 1.0f / sqrtf((ss / size) + eps);
 
     // normalize and scale
     for (int j = 0; j < size; j++)
-        o[j] = weight[j] * (ss * x[j]);
+        o[j] = (weight[j] + (zero_centered ? 1.0f : 0.0f)) * (ss * x[j]);
 }
 
 void softmax(float *x, int size) {
     // find max value (for numerical stability)
-    float max_val = 0;
+    float max_val = -INFINITY;
     for (int i = 0; i < size; i++)
         if (x[i] > max_val)
             max_val = x[i];
@@ -306,147 +485,355 @@ void softmax(float *x, int size) {
         x[i] /= sum;
 }
 
-void matmul(float *xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
-    // W (d,n) @ x (n,) -> xout (d,)
-    // by far the most amount of time is spent inside this little function
-    // inputs to this function are both quantized
+static inline float matmul_row(QuantizedTensor *x, QuantizedTensor *w, int n, int row) {
+    float val = 0;
+    int in = row * n;
 
-    #pragma omp parallel for
-    for (int i = 0; i < d; i++) {
-        float val = 0;
-        int in = i * n;
-
-        // do the matmul in groups of GS
-        for (int j = 0; j <= n - GS; j += GS) {
-            int32_t ival = 0;
-            for (int k = 0; k < GS; k++)
-                ival += x->q[j + k] * w->q[in + j + k];
-
-            val += ((float) ival) * w->s[(in + j) / GS] * x->s[j / GS];
+    for (int j = 0; j <= n - GS; j += GS) {
+        int32_t ival = 0;
+        int k = 0;
+        #if defined(__AVX2__) || defined(_M_AVX2)
+        __m256i sum = _mm256_setzero_si256();
+        for (; k <= GS - 16; k += 16) {
+            __m128i x8 = _mm_loadu_si128((const __m128i *)(x->q + j + k));
+            __m128i w8 = _mm_loadu_si128((const __m128i *)(w->q + in + j + k));
+            __m256i x16 = _mm256_cvtepi8_epi16(x8);
+            __m256i w16 = _mm256_cvtepi8_epi16(w8);
+            sum = _mm256_add_epi32(
+                sum, _mm256_madd_epi16(x16, w16));
         }
+        __m128i low = _mm256_castsi256_si128(sum);
+        __m128i high = _mm256_extracti128_si256(sum, 1);
+        __m128i reduced = _mm_add_epi32(low, high);
+        reduced = _mm_hadd_epi32(reduced, reduced);
+        reduced = _mm_hadd_epi32(reduced, reduced);
+        ival = _mm_cvtsi128_si32(reduced);
+        #endif
+        for (; k < GS; k++)
+            ival += x->q[j + k] * w->q[in + j + k];
 
-        xout[i] = val;
+        val += ((float) ival) * w->s[(in + j) / GS] * x->s[j / GS];
+    }
+    return val;
+}
+
+static inline float dot_f32(const float *a, const float *b, int n) {
+    #if defined(__AVX2__) || defined(_M_AVX2)
+    int i = 0;
+    __m256 sum = _mm256_setzero_ps();
+    for (; i <= n - 8; i += 8) {
+        __m256 av = _mm256_loadu_ps(a + i);
+        __m256 bv = _mm256_loadu_ps(b + i);
+        sum = _mm256_fmadd_ps(av, bv, sum);
+    }
+    __m128 low = _mm256_castps256_ps128(sum);
+    __m128 high = _mm256_extractf128_ps(sum, 1);
+    __m128 total = _mm_add_ps(low, high);
+    total = _mm_hadd_ps(total, total);
+    total = _mm_hadd_ps(total, total);
+    float value = _mm_cvtss_f32(total);
+    for (; i < n; i++)
+        value += a[i] * b[i];
+    return value;
+    #else
+    float value = 0.0f;
+    for (int i = 0; i < n; i++)
+        value += a[i] * b[i];
+    return value;
+    #endif
+}
+
+void matmul(float *xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
+    int i;
+    #pragma omp parallel for if(d >= 256) schedule(static)
+    for (i = 0; i < d; i++) {
+        xout[i] = matmul_row(x, w, n, i);
     }
 }
 
-float *forward(Transformer *transformer, int token, int pos) {
+void matmul_batch(
+    QuantizedTensor *x, int n, int count,
+    float **outputs, QuantizedTensor **weights, const int *dimensions
+) {
+    int rows = 0;
+    for (int projection = 0; projection < count; projection++)
+        if (dimensions[projection] > rows)
+            rows = dimensions[projection];
+
+    int row;
+    #pragma omp parallel for if(rows >= 256) schedule(static)
+    for (row = 0; row < rows; row++) {
+        for (int projection = 0; projection < count; projection++) {
+            if (row < dimensions[projection])
+                outputs[projection][row] = matmul_row(
+                    x, weights[projection], n, row);
+        }
+    }
+}
+
+static inline float sigmoidf_fast(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static inline float silu(float x) {
+    return x * sigmoidf_fast(x);
+}
+
+static inline float softplusf(float x) {
+    return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
+}
+
+static inline void rope(
+    float *x, int head_dim, int rotary_dim, int pos,
+    const float *rope_cos, const float *rope_sin, int seq_len
+) {
+    int half = rotary_dim / 2;
+    const float *cos_values = rope_cos + (uint64_t)pos * half;
+    const float *sin_values = rope_sin + (uint64_t)pos * half;
+    for (int j = 0; j < half; j++) {
+        float cos_freq = cos_values[j];
+        float sin_freq = sin_values[j];
+        float left = x[j];
+        float right = x[j + half];
+        x[j] = left * cos_freq - right * sin_freq;
+        x[j + half] = left * sin_freq + right * cos_freq;
+    }
+    (void)head_dim;
+    (void)seq_len;
+}
+
+static void l2_normalize(float *x, int size) {
+    float sum = 0.0f;
+    for (int i = 0; i < size; i++)
+        sum += x[i] * x[i];
+    float scale = 1.0f / sqrtf(sum + 1e-6f);
+    for (int i = 0; i < size; i++)
+        x[i] *= scale;
+}
+
+float *forward(Transformer *transformer, int token, int pos, int compute_logits) {
     Config *p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
     int kv_dim = p->n_kv_heads * p->head_dim;
     int kv_mul = p->n_heads / p->n_kv_heads; // integer multiplier of the kv sharing in multiquery
     int all_heads_dim = p->n_heads * p->head_dim;
+    int full_layer = 0;
+    int linear_layer = 0;
+    float norm_eps = p->version == 2 ? 1e-6f : 1e-6f;
 
-    // copy the token embedding into s->x
-    memcpy(s->x, w->token_embedding_table + token * p->dim, p->dim * sizeof(float));
+    if (p->version == 2 && pos == 0) {
+        int conv_dim = 2 * p->linear_n_key_heads * p->linear_key_head_dim
+            + p->linear_n_value_heads * p->linear_value_head_dim;
+        memset(s->linear_conv_state, 0, p->n_linear_layers * (size_t)conv_dim
+            * (p->linear_conv_kernel_dim - 1) * sizeof(float));
+        memset(s->linear_recurrent_state, 0,
+            p->n_linear_layers * (size_t)p->linear_n_value_heads
+            * p->linear_key_head_dim * p->linear_value_head_dim * sizeof(float));
+    }
+
+    for (int i = 0; i < p->dim; i++) {
+        int embedding_offset = token * p->dim + i;
+        s->x[i] = w->q_tokens->q[embedding_offset] * w->q_tokens->s[embedding_offset / GS];
+    }
 
     // forward all the layers
     for (int l = 0; l < p->n_layers; l++) {
         // save key,value at this time step (pos) to our kv cache
-        uint64_t loff = l * (uint64_t)p->seq_len * kv_dim; // kv cache layer offset for convenience
+        uint64_t loff = (p->version == 2 ? full_layer : l)
+            * (uint64_t)p->seq_len * kv_dim;
 
         s->k = s->key_cache + loff + pos * kv_dim;
         s->v = s->value_cache + loff + pos * kv_dim;
 
         // attention rmsnorm
-        rmsnorm(s->xb, s->x, w->rms_att_weight + l * p->dim, p->dim);
-
-        // qkv matmuls for this position
+        rmsnorm(s->xb, s->x, w->rms_att_weight + l * p->dim, p->dim,
+                norm_eps, p->version == 2);
         quantize(&s->xq, s->xb, p->dim);
-        matmul(s->q, &s->xq, w->wq + l, p->dim, all_heads_dim);
-        matmul(s->k, &s->xq, w->wk + l, p->dim, kv_dim);
-        matmul(s->v, &s->xq, w->wv + l, p->dim, kv_dim);
 
-        /* ------------ Q-RMSNorm + rotate each query head ------------- */
-        for (int h = 0; h < p->n_heads; h++) {
-            float *q = s->q + h * p->head_dim;
+        if (p->version == 2 && !(p->full_attention_mask & (1u << l))) {
+            int li = linear_layer++;
+            int conv_dim = 2 * p->linear_n_key_heads * p->linear_key_head_dim
+                + p->linear_n_value_heads * p->linear_value_head_dim;
+            int key_dim = p->linear_n_key_heads * p->linear_key_head_dim;
+            int value_dim = p->linear_n_value_heads * p->linear_value_head_dim;
 
-            rmsnorm(q, q, w->q_norm_weights + l * p->head_dim, p->head_dim);
-            for (int j = 0; j < p->head_dim/2; j++) {
-                float freq = powf(1e6, -(float)j / (p->head_dim/2));
-                float cos_freq = cosf(pos * freq), sin_freq = sinf(pos * freq);
+            float *linear_outputs[] = {
+                s->linear_qkv, s->linear_z, s->linear_b, s->linear_a
+            };
+            QuantizedTensor *linear_weights[] = {
+                w->linear_qkv + li, w->linear_z + li,
+                w->linear_b + li, w->linear_a + li
+            };
+            int linear_dimensions[] = {
+                conv_dim, value_dim,
+                p->linear_n_value_heads, p->linear_n_value_heads
+            };
+            matmul_batch(&s->xq, p->dim, 4,
+                         linear_outputs, linear_weights, linear_dimensions);
 
-                float x = q[j]; // real part
-                float y = q[j + p->head_dim/2]; // imag part
-
-                q[j] = x * cos_freq - y * sin_freq; // new real
-                q[j + p->head_dim/2] = x * sin_freq + y * cos_freq; // new imag
+            int kernel = p->linear_conv_kernel_dim;
+            uint64_t conv_base = li * (uint64_t)conv_dim * (kernel - 1);
+            for (int c = 0; c < conv_dim; c++) {
+                float *state = s->linear_conv_state + conv_base + c * (kernel - 1);
+                QuantizedTensor *conv = w->linear_conv + li;
+                int weight_offset = c * kernel;
+                float value = 0.0f;
+                for (int d = 0; d < kernel - 1; d++)
+                    value += state[d] * conv->q[weight_offset + d]
+                        * conv->s[(weight_offset + d) / GS];
+                value += s->linear_qkv[c] * conv->q[weight_offset + kernel - 1]
+                    * conv->s[(weight_offset + kernel - 1) / GS];
+                memmove(state, state + 1, (kernel - 2) * sizeof(float));
+                state[kernel - 2] = s->linear_qkv[c];
+                s->linear_qkv[c] = silu(value);
             }
+
+            float *query = s->linear_qkv;
+            float *key = query + key_dim;
+            float *value = key + key_dim;
+            for (int h = 0; h < p->linear_n_key_heads; h++)
+                l2_normalize(query + h * p->linear_key_head_dim, p->linear_key_head_dim);
+            for (int h = 0; h < p->linear_n_key_heads; h++)
+                l2_normalize(key + h * p->linear_key_head_dim, p->linear_key_head_dim);
+
+            uint64_t state_base = li * (uint64_t)p->linear_n_value_heads
+                * p->linear_key_head_dim * p->linear_value_head_dim;
+            int value_per_key = p->linear_n_value_heads / p->linear_n_key_heads;
+            int h;
+            #pragma omp parallel for schedule(static)
+            for (h = 0; h < p->linear_n_value_heads; h++) {
+                float *q = query + (h / value_per_key) * p->linear_key_head_dim;
+                float *k = key + (h / value_per_key) * p->linear_key_head_dim;
+                float *v = value + h * p->linear_value_head_dim;
+                float *state = s->linear_recurrent_state + state_base
+                    + h * (uint64_t)p->linear_key_head_dim * p->linear_value_head_dim;
+                float decay_input = -expf(w->linear_A_log[li * p->linear_n_value_heads + h])
+                    * softplusf(s->linear_a[h] + w->linear_dt_bias[li * p->linear_n_value_heads + h]);
+                float decay = expf(decay_input);
+                float beta = sigmoidf_fast(s->linear_b[h]);
+                for (int d = 0; d < p->linear_value_head_dim; d++) {
+                    float memory = 0.0f;
+                    for (int i = 0; i < p->linear_key_head_dim; i++)
+                        memory += state[i * p->linear_value_head_dim + d] * k[i];
+                    float delta = (v[d] - memory) * beta;
+                    float output = 0.0f;
+                    for (int i = 0; i < p->linear_key_head_dim; i++) {
+                        float *cell = state + i * p->linear_value_head_dim + d;
+                        *cell = *cell * decay + k[i] * delta;
+                        output += *cell * q[i] / sqrtf((float)p->linear_key_head_dim);
+                    }
+                    v[d] = output;
+                }
+
+                float mean_square = 0.0f;
+                for (int d = 0; d < p->linear_value_head_dim; d++)
+                    mean_square += v[d] * v[d];
+                float norm_scale = 1.0f / sqrtf(mean_square / p->linear_value_head_dim + norm_eps);
+                for (int d = 0; d < p->linear_value_head_dim; d++) {
+                    v[d] *= norm_scale * w->linear_norm_weights[
+                        li * p->linear_value_head_dim + d];
+                    v[d] *= silu(s->linear_z[h * p->linear_value_head_dim + d]);
+                }
+            }
+            quantize(&s->hq, value, value_dim);
+            matmul(s->xb, &s->hq, w->linear_out + li, value_dim, p->dim);
+        } else {
+            int fl = p->version == 1 ? l : full_layer++;
+            float *attention_outputs[] = { s->q, s->k_full, s->v };
+            QuantizedTensor *attention_weights[] = {
+                w->wq + fl, w->wk + fl, w->wv + fl
+            };
+            int attention_dimensions[] = {
+                p->version == 2 ? all_heads_dim * 2 : all_heads_dim,
+                kv_dim, kv_dim
+            };
+            matmul_batch(&s->xq, p->dim, 3,
+                         attention_outputs, attention_weights, attention_dimensions);
+            if (p->version == 2) {
+                for (int h = 0; h < p->n_heads; h++) {
+                    memcpy(s->q + h * p->head_dim,
+                           s->q + h * p->head_dim * 2, p->head_dim * sizeof(float));
+                    memcpy(s->q_gate + h * p->head_dim,
+                           s->q + h * p->head_dim * 2 + p->head_dim, p->head_dim * sizeof(float));
+                }
+            }
+
+            for (int h = 0; h < p->n_heads; h++) {
+                float *q = s->q + h * p->head_dim;
+                rmsnorm(q, q, w->q_norm_weights + fl * p->head_dim, p->head_dim,
+                        norm_eps, p->zero_centered_norm);
+                rope(q, p->head_dim, p->version == 2 ? p->rope_dim : p->head_dim,
+                     pos, s->rope_cos, s->rope_sin, p->seq_len);
+            }
+            s->k = s->key_cache + loff + pos * kv_dim;
+            for (int h = 0; h < p->n_kv_heads; h++) {
+                float *k = s->k_full + h * p->head_dim;
+                rmsnorm(k, k, w->k_norm_weights + fl * p->head_dim, p->head_dim,
+                        norm_eps, p->zero_centered_norm);
+                rope(k, p->head_dim, p->version == 2 ? p->rope_dim : p->head_dim,
+                     pos, s->rope_cos, s->rope_sin, p->seq_len);
+                memcpy(s->k + h * p->head_dim, k, p->head_dim * sizeof(float));
+            }
+
+            int h;
+            #pragma omp parallel for schedule(static)
+            for (h = 0; h < p->n_heads; h++) {
+                float *q = s->q + h * p->head_dim;
+                float *att = s->att + h * p->seq_len;
+                for (int t = 0; t <= pos; t++) {
+                    float *k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * p->head_dim;
+                    att[t] = dot_f32(q, k, p->head_dim) * s->attention_scale;
+                }
+                softmax(att, pos + 1);
+                float *xb = s->xb + h * p->head_dim;
+                memset(xb, 0, p->head_dim * sizeof(float));
+                for (int t = 0; t <= pos; t++) {
+                    float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * p->head_dim;
+                    #if defined(__AVX2__) || defined(_M_AVX2)
+                    __m256 weight = _mm256_set1_ps(att[t]);
+                    int i = 0;
+                    for (; i <= p->head_dim - 8; i += 8) {
+                        __m256 value = _mm256_loadu_ps(v + i);
+                        __m256 output = _mm256_loadu_ps(xb + i);
+                        _mm256_storeu_ps(xb + i, _mm256_fmadd_ps(weight, value, output));
+                    }
+                    for (; i < p->head_dim; i++)
+                        xb[i] += att[t] * v[i];
+                    #else
+                    for (int i = 0; i < p->head_dim; i++)
+                        xb[i] += att[t] * v[i];
+                    #endif
+                }
+                if (p->version == 2) {
+                    for (int i = 0; i < p->head_dim; i++)
+                        xb[i] *= sigmoidf_fast(s->q_gate[h * p->head_dim + i]);
+                }
+            }
+            quantize(&s->xq, s->xb, all_heads_dim);
+            matmul(s->xb, &s->xq, w->wo + fl, all_heads_dim, p->dim);
         }
-
-        /* ------------ K-RMSNorm + rotate each key head ------------ */
-        for (int h = 0; h < p->n_kv_heads; h++) {
-            float *k = s->k + h * p->head_dim;
-
-            rmsnorm(k, k, w->k_norm_weights + l * p->head_dim, p->head_dim);
-            for (int j = 0; j < p->head_dim/2; j++) {
-                float freq = powf(1e6, -(float)j / (p->head_dim/2));
-                float cos_freq = cosf(pos * freq), sin_freq = sinf(pos * freq);
-
-                float x = k[j];
-                float y = k[j + p->head_dim/2];
-
-                k[j] = x * cos_freq - y * sin_freq;
-                k[j + p->head_dim/2] = x * sin_freq + y * cos_freq;
-            }
-        }
-
-        // multihead attention. iterate over all heads
-        #pragma omp parallel for
-        for (int h = 0; h < p->n_heads; h++) {
-            // get the query vector for this head
-            float *q = s->q + h * p->head_dim;
-            // attention scores for this head
-            float *att = s->att + h * p->seq_len;
-            // iterate over all timesteps, including the current one
-            for (int t = 0; t <= pos; t++) {
-                // get the key vector for this head and at this timestep
-                float *k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * p->head_dim;
-                // calculate the attention score as the dot product of q and k
-                float score = 0;
-                for (int i = 0; i < p->head_dim; i++)
-                    score += q[i] * k[i];
-
-                // save the score to the attention buffer
-                att[t] = score / sqrtf(p->head_dim);
-            }
-
-            // softmax the scores to get attention weights, from 0..pos inclusively
-            softmax(att, pos + 1);
-
-            // weighted sum of the values, store back into xb
-            float *xb = s->xb + h * p->head_dim;
-            memset(xb, 0, p->head_dim * sizeof(float));
-            for (int t = 0; t <= pos; t++) {
-                // get the value vector for this head and at this timestep
-                float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * p->head_dim;
-                // get the attention weight for this timestep, then accumulate the weighted value into xb
-                for (int i = 0; i < p->head_dim; i++)
-                    xb[i] += att[t] * v[i];
-            }
-        }
-
-        // final matmul to get the output of the attention
-        quantize(&s->xq, s->xb, all_heads_dim);
-        matmul(s->xb, &s->xq, w->wo + l, all_heads_dim, p->dim);
 
         // residual connection back into s->x
         for (int i = 0; i < p->dim; i++)
             s->x[i] += s->xb[i];
 
         // ffn rmsnorm
-        rmsnorm(s->xb, s->x, w->rms_ffn_weight + l * p->dim, p->dim);
+        rmsnorm(s->xb, s->x, w->rms_ffn_weight + l * p->dim, p->dim,
+                norm_eps, p->zero_centered_norm);
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
         quantize(&s->xq, s->xb, p->dim);
-        matmul(s->hb, &s->xq, w->w1 + l, p->dim, p->hidden_dim);
-        matmul(s->hb2, &s->xq, w->w3 + l, p->dim, p->hidden_dim);
+        float *ffn_outputs[] = { s->hb, s->hb2 };
+        QuantizedTensor *ffn_weights[] = { w->w1 + l, w->w3 + l };
+        int ffn_dimensions[] = { p->hidden_dim, p->hidden_dim };
+        matmul_batch(&s->xq, p->dim, 2, ffn_outputs, ffn_weights, ffn_dimensions);
 
         // SwiGLU non-linearity
         // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
         for (int i = 0; i < p->hidden_dim; i++)
-            s->hb[i] *= s->hb2[i] * (1.0f / (1.0f + expf(-s->hb[i])));
+            s->hb[i] = silu(s->hb[i]) * s->hb2[i];
 
         // final matmul to get the output of the ffn
         quantize(&s->hq, s->hb, p->hidden_dim);
@@ -457,10 +844,10 @@ float *forward(Transformer *transformer, int token, int pos) {
             s->x[i] += s->xb[i];
     }
 
-    // final rmsnorm
-    rmsnorm(s->x, s->x, w->rms_final_weight, p->dim);
+    if (!compute_logits)
+        return NULL;
 
-    // classifier into logits
+    rmsnorm(s->x, s->x, w->rms_final_weight, p->dim, norm_eps, p->zero_centered_norm);
     quantize(&s->xq, s->x, p->dim);
     matmul(s->logits, &s->xq, w->wcls, p->dim, p->vocab_size);
     return s->logits;
@@ -472,6 +859,8 @@ float *forward(Transformer *transformer, int token, int pos) {
 typedef struct {
     char **vocab;
     float *merge_scores;
+    int *token_index;
+    int token_index_capacity;
     int vocab_size;
     unsigned int max_token_length;
     unsigned int bos_token_id;
@@ -479,6 +868,30 @@ typedef struct {
     char prompt_template[1024];
     char system_prompt_template[1024];
 } Tokenizer;
+
+uint32_t token_hash(const char *str) {
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+int token_lookup(Tokenizer *t, const char *str) {
+    if (!t->token_index_capacity)
+        return -1;
+    unsigned int slot = token_hash(str) & (t->token_index_capacity - 1);
+    for (int probe = 0; probe < t->token_index_capacity; probe++) {
+        int id = t->token_index[slot];
+        if (id < 0)
+            return -1;
+        if (strcmp(str, t->vocab[id]) == 0)
+            return id;
+        slot = (slot + 1) & (t->token_index_capacity - 1);
+    }
+    return -1;
+}
 
 void load_prompt_template(char *checkpoint_path, char *out_template, int with_system_prompt, int enable_thinking) {
     char prompt_path[1024];
@@ -529,6 +942,19 @@ void build_tokenizer(Tokenizer *t, char *checkpoint_path, int vocab_size, int en
     }
     fclose(file);
 
+    t->token_index_capacity = 1;
+    while (t->token_index_capacity < vocab_size * 2)
+        t->token_index_capacity *= 2;
+    t->token_index = malloc(t->token_index_capacity * sizeof(int));
+    for (int i = 0; i < t->token_index_capacity; i++)
+        t->token_index[i] = -1;
+    for (int id = 0; id < vocab_size; id++) {
+        unsigned int slot = token_hash(t->vocab[id]) & (t->token_index_capacity - 1);
+        while (t->token_index[slot] >= 0)
+            slot = (slot + 1) & (t->token_index_capacity - 1);
+        t->token_index[slot] = id;
+    }
+
     load_prompt_template(checkpoint_path, t->prompt_template, 0, enable_thinking);
     load_prompt_template(checkpoint_path, t->system_prompt_template, 1, enable_thinking);
 }
@@ -537,22 +963,14 @@ void free_tokenizer(Tokenizer *t) {
     for (int i = 0; i < t->vocab_size; i++) { free(t->vocab[i]); }
     free(t->vocab);
     free(t->merge_scores);
+    free(t->token_index);
 }
 
 char *decode(Tokenizer *t, int token) {
     return t->vocab[token];
 }
 
-int str_lookup(char *str, char **vocab, int vocab_size) {
-    // find a match for str in vocab, return its index or -1 if not found
-    for (int i = 0; i < vocab_size; i++)
-        if (!strcmp(str, vocab[i]))
-            return i;
-
-    return -1;
-}
-
-void encode(Tokenizer *t, char *text, int *tokens, int *n_tokens) {
+int encode(Tokenizer *t, char *text, int *tokens, int token_capacity, int *n_tokens) {
     // encode the string text (input) into an upper-bound preallocated tokens[] array
 
     // create a temporary buffer that will store merge candidates of always two consecutive tokens
@@ -588,7 +1006,7 @@ void encode(Tokenizer *t, char *text, int *tokens, int *n_tokens) {
               strncpy(special_token, c, end_of_token_pos + 1);
               special_token[end_of_token_pos + 1] = 0;
 
-              id = str_lookup(special_token, t->vocab, t->vocab_size);
+              id = token_lookup(t, special_token);
               if (id != -1) {
                   c += end_of_token_pos;
                   found_special_token = 1;
@@ -598,14 +1016,17 @@ void encode(Tokenizer *t, char *text, int *tokens, int *n_tokens) {
 
         // not a special token, just look up the single character
         if (!found_special_token)
-            id = str_lookup(str_buffer, t->vocab, t->vocab_size);
+            id = token_lookup(t, str_buffer);
 
         if (id != -1) {
             // we found this codepoint in vocab, add it as a token
+            if (*n_tokens >= token_capacity) {
+                free(str_buffer);
+                return 0;
+            }
             tokens[(*n_tokens)++] = id;
         } else {
             printf("Warning: unknown character code point %d in input, skipping.\n", *str_buffer);
-            (*n_tokens)++;
         }
     }
 
@@ -618,7 +1039,7 @@ void encode(Tokenizer *t, char *text, int *tokens, int *n_tokens) {
         for (int i = 0; i < (*n_tokens - 1); i++) {
             // check if we can merge the pair (tokens[i], tokens[i+1])
             sprintf(str_buffer, "%s%s", t->vocab[tokens[i]], t->vocab[tokens[i + 1]]);
-            int id = str_lookup(str_buffer, t->vocab, t->vocab_size);
+            int id = token_lookup(t, str_buffer);
 
             if (id != -1 && t->merge_scores[id] > best_score) {
                 // this merge pair exists in vocab! record its score and position
@@ -641,6 +1062,7 @@ void encode(Tokenizer *t, char *text, int *tokens, int *n_tokens) {
     }
 
     free(str_buffer);
+    return 1;
 }
 
 // ----------------------------------------------------------------------------
@@ -791,12 +1213,27 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
 
     // encode the (string) prompt into tokens sequence
     int num_prompt_tokens = 0;
-    int *prompt_tokens = (int*)malloc((strlen(prompt)+3) * sizeof(int)); // +3 for '\0', ?BOS, ?EOS
-    encode(tokenizer, prompt, prompt_tokens, &num_prompt_tokens);
+    size_t prompt_capacity = strlen(prompt) + 3;
+    int *prompt_tokens = (int*)malloc(prompt_capacity * sizeof(int));
+    if (!prompt_tokens) {
+        fprintf(stderr, "Failed to allocate token buffer.\n");
+        exit(EXIT_FAILURE);
+    }
+    if (!encode(tokenizer, prompt, prompt_tokens, prompt_capacity, &num_prompt_tokens) ||
+        num_prompt_tokens > transformer->config.seq_len) {
+        fprintf(stderr, "Prompt exceeds the %d-token context window.\n",
+                transformer->config.seq_len);
+        free(prompt_tokens);
+        exit(EXIT_FAILURE);
+    }
     if (num_prompt_tokens < 1) {
         fprintf(stderr, "Please provide a prompt using -i <string> on the command line.\n");
         exit(EXIT_FAILURE);
     }
+    InferenceStats stats = {
+        .start_time = seconds_now(),
+        .prompt_tokens = num_prompt_tokens,
+    };
 
     // start the main loop
     int next;        // will store the next token in the sequence
@@ -805,7 +1242,7 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
 
     while (pos < transformer->config.seq_len) {
         // forward the transformer to get logits for the next token
-        float *logits = forward(transformer, token, pos);
+        float *logits = forward(transformer, token, pos, pos >= num_prompt_tokens - 1);
 
         // advance the state state machine
         if (pos < num_prompt_tokens - 1) {
@@ -814,6 +1251,11 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         } else {
             // otherwise sample the next token from the logits
             next = sample(sampler, logits);
+            stats.generated_tokens++;
+            if (stats.prefill_end_time == 0.0) {
+                stats.prefill_end_time = seconds_now();
+                stats.first_token_time = stats.prefill_end_time;
+            }
         }
         pos++;
 
@@ -826,35 +1268,158 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
         if (pos >= num_prompt_tokens && (next == tokenizer->bos_token_id || next == tokenizer->eos_token_id))
             break;
     }
+    if (stats.prefill_end_time == 0.0)
+        stats.prefill_end_time = seconds_now();
+    print_inference_stats(&stats);
     printf("\n");
     free(prompt_tokens);
 }
 
-void read_stdin(const char *guide, char *buffer, size_t bufsize) {
-    // read a line from stdin, up to but not including \n
+char *read_stdin(const char *guide) {
     printf("%s", guide);
-    if (fgets(buffer, bufsize, stdin) != NULL) {
-        size_t len = strlen(buffer);
-        if (len > 0 && buffer[len - 1] == '\n')
-            buffer[len - 1] = 0; // strip newline
+    fflush(stdout);
+    size_t capacity = 4096;
+    size_t length = 0;
+    char *buffer = malloc(capacity);
+    if (!buffer)
+        return NULL;
+
+    int c;
+    while ((c = fgetc(stdin)) != EOF) {
+        if (c == '\n')
+            break;
+        if (length + 1 >= capacity) {
+            if (capacity > SIZE_MAX / 2) {
+                free(buffer);
+                return NULL;
+            }
+            capacity *= 2;
+            char *grown = realloc(buffer, capacity);
+            if (!grown) {
+                free(buffer);
+                return NULL;
+            }
+            buffer = grown;
+        }
+        buffer[length++] = (char)c;
     }
+    buffer[length] = 0;
+    return buffer;
+}
+
+char *render_prompt(const char *template, const char *first, const char *second) {
+    size_t first_len = strlen(first);
+    size_t second_len = second ? strlen(second) : 0;
+    size_t placeholders = 0;
+    const char *cursor = template;
+    while ((cursor = strstr(cursor, "%s")) != NULL) {
+        placeholders++;
+        cursor += 2;
+    }
+    if (placeholders == 0) {
+        char *out = malloc(strlen(template) + 1);
+        if (out)
+            strcpy(out, template);
+        return out;
+    }
+
+    int replacement_count = second ? 2 : 1;
+    if ((int)placeholders < replacement_count)
+        return NULL;
+    if (strlen(template) > SIZE_MAX - first_len - second_len - 1)
+        return NULL;
+    size_t capacity = strlen(template) + first_len + second_len + 1;
+    char *out = malloc(capacity);
+    if (!out)
+        return NULL;
+    if (second)
+        snprintf(out, capacity, template, first, second);
+    else
+        snprintf(out, capacity, template, first);
+    return out;
+}
+
+char *read_text_file(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return NULL;
+
+    size_t capacity = 4096;
+    size_t length = 0;
+    char *text = malloc(capacity + 1);
+    if (!text) {
+        fclose(file);
+        return NULL;
+    }
+
+    for (;;) {
+        if (length == capacity) {
+            if (capacity > (SIZE_MAX - 1) / 2) {
+                free(text);
+                fclose(file);
+                return NULL;
+            }
+            capacity *= 2;
+            char *grown = realloc(text, capacity + 1);
+            if (!grown) {
+                free(text);
+                fclose(file);
+                return NULL;
+            }
+            text = grown;
+        }
+        size_t count = fread(text + length, 1, capacity - length, file);
+        length += count;
+        if (count == 0)
+            break;
+    }
+    if (ferror(file)) {
+        free(text);
+        fclose(file);
+        return NULL;
+    }
+    text[length] = 0;
+    fclose(file);
+    return text;
+}
+
+char *build_summary_prompt(const char *text) {
+    const char *instruction =
+        "Summarize the following text clearly and concisely. "
+        "Preserve the main facts, decisions, and important numbers.\n\n";
+    size_t prefix_length = strlen(instruction);
+    size_t text_length = strlen(text);
+    if (prefix_length > SIZE_MAX - text_length - 1)
+        return NULL;
+    char *prompt = malloc(prefix_length + text_length + 1);
+    if (!prompt)
+        return NULL;
+    memcpy(prompt, instruction, prefix_length);
+    memcpy(prompt + prefix_length, text, text_length + 1);
+    return prompt;
 }
 
 // ----------------------------------------------------------------------------
 // chat loop
 
 void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char *cli_user_prompt, char *system_prompt) {
-    // buffers for reading the system prompt and user prompt from stdin
-    char user_prompt[PROMPT_BUFFER_SIZE];
-    char rendered_prompt[PROMPT_BUFFER_SIZE];
+    char *user_prompt = NULL;
+    char *rendered_prompt = NULL;
     int num_prompt_tokens = 0;
-    int *prompt_tokens = (int *)malloc(PROMPT_BUFFER_SIZE * sizeof(int));
+    int *prompt_tokens = (int *)malloc(transformer->config.seq_len * sizeof(int));
+    size_t prompt_token_capacity = transformer->config.seq_len;
+    if (!prompt_tokens) {
+        fprintf(stderr, "Failed to allocate context-sized token buffer.\n");
+        exit(EXIT_FAILURE);
+    }
 
     // start the main loop
     int user_turn = 1; // user starts
     int next;        // will store the next token in the sequence
     int token;       // stores the current token to feed into the transformer
     int pos = 0;     // position in the sequence
+    InferenceStats stats = {0};
+    int stats_reported = 1;
 
     while (1) {
         // if context window is exceeded, clear it
@@ -869,27 +1434,71 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char
             // get the user prompt
             if (cli_user_prompt != NULL) {
                 // user prompt for position 0 was passed in, use it
-                if (pos > 0)
+                if (pos > 0) {
+                    if (!stats_reported) {
+                        if (stats.prefill_end_time == 0.0)
+                            stats.prefill_end_time = seconds_now();
+                        print_inference_stats(&stats);
+                    }
                     break;
+                }
+                user_prompt = malloc(strlen(cli_user_prompt) + 1);
+                if (!user_prompt) {
+                    fprintf(stderr, "Failed to allocate CLI prompt.\n");
+                    goto cleanup_chat;
+                }
                 strcpy(user_prompt, cli_user_prompt);
             } else {
                 // otherwise get user prompt from stdin
-                read_stdin("\n> ", user_prompt, sizeof(user_prompt));
+                free(user_prompt);
+                user_prompt = read_stdin("\n> ");
+                if (!user_prompt) {
+                    fprintf(stderr, "Failed to read prompt.\n");
+                    goto cleanup_chat;
+                }
                 // terminate if user enters a blank prompt
                 if (!user_prompt[0])
                     break;
             }
 
             // render user/system prompts into the Qwen3 prompt template schema
+            free(rendered_prompt);
             if (pos == 0 && system_prompt)
-                sprintf(rendered_prompt, tokenizer->system_prompt_template, system_prompt, user_prompt);
+                rendered_prompt = render_prompt(
+                    tokenizer->system_prompt_template, system_prompt, user_prompt);
             else
-                sprintf(rendered_prompt, tokenizer->prompt_template, user_prompt);
+                rendered_prompt = render_prompt(
+                    tokenizer->prompt_template, user_prompt, NULL);
+            if (!rendered_prompt) {
+                fprintf(stderr, "Failed to render prompt or invalid prompt template.\n");
+                goto cleanup_chat;
+            }
 
             // encode the rendered prompt into tokens
-            encode(tokenizer, rendered_prompt, prompt_tokens, &num_prompt_tokens);
+            size_t rendered_length = strlen(rendered_prompt) + 1;
+            if (rendered_length > prompt_token_capacity) {
+                int *grown = realloc(prompt_tokens, rendered_length * sizeof(int));
+                if (!grown) {
+                    fprintf(stderr, "Failed to grow token buffer.\n");
+                    goto cleanup_chat;
+                }
+                prompt_tokens = grown;
+                prompt_token_capacity = rendered_length;
+            }
+            if (!encode(tokenizer, rendered_prompt, prompt_tokens,
+                        prompt_token_capacity, &num_prompt_tokens) ||
+                num_prompt_tokens > transformer->config.seq_len) {
+                fprintf(stderr, "Prompt exceeds the %d-token context window.\n",
+                        transformer->config.seq_len);
+                goto cleanup_chat;
+            }
             pos = 0; // reset the user index
             user_turn = 0;
+            stats = (InferenceStats) {
+                .start_time = seconds_now(),
+                .prompt_tokens = num_prompt_tokens,
+            };
+            stats_reported = 0;
         }
 
         // determine the token to pass into the transformer next
@@ -902,13 +1511,29 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char
         }
 
         // forward the transformer to get logits for the next token
-        float *logits = forward(transformer, token, pos++);
-        next = sample(sampler, logits);
+        int prompt_token = pos < num_prompt_tokens;
+        int is_last_prompt_token = pos == num_prompt_tokens - 1;
+        float *logits = forward(
+            transformer, token, pos++, !prompt_token || is_last_prompt_token);
+        if (logits) {
+            next = sample(sampler, logits);
+            if (is_last_prompt_token && stats.prefill_end_time == 0.0) {
+                stats.prefill_end_time = seconds_now();
+                stats.first_token_time = stats.prefill_end_time;
+                stats.generated_tokens = 1;
+            } else if (!prompt_token) {
+                stats.generated_tokens++;
+            }
+        }
 
         // assistant is responding
         if (pos >= num_prompt_tokens) {
             if (token == tokenizer->bos_token_id || token == tokenizer->eos_token_id) {
                 // EOS token ends the assistant turn
+                if (stats.prefill_end_time == 0.0)
+                    stats.prefill_end_time = seconds_now();
+                print_inference_stats(&stats);
+                stats_reported = 1;
                 printf("\n");
                 user_turn = 1;
             } else if (next != tokenizer->bos_token_id && next != tokenizer->eos_token_id) {
@@ -917,6 +1542,9 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char
             }
         }
     }
+cleanup_chat:
+    free(rendered_prompt);
+    free(user_prompt);
     free(prompt_tokens);
 }
 
@@ -933,12 +1561,17 @@ void error_usage() {
     fprintf(stderr, "  -c <int>    context window size, 0 (default) = max_seq_len\n");
     fprintf(stderr, "  -m <string> mode: generate|chat, default: chat\n");
     fprintf(stderr, "  -i <string> input prompt\n");
+    fprintf(stderr, "  -f <file>   summarize a Windows text file, including multiple lines\n");
     fprintf(stderr, "  -y <string> system prompt in chat mode, default is none\n");
     fprintf(stderr, "  -r <int>    reasoning mode, 0 (default) = no thinking, 1 = thinking\n");
     exit(EXIT_FAILURE);
 }
 
 int main(int argc, char *argv[]) {
+    #ifdef _OPENMP
+    if (getenv("OMP_NUM_THREADS") == NULL)
+        omp_set_num_threads(10);
+    #endif
     // default parameters
     char *checkpoint_path = NULL;  // e.g. out/model.bin
     float temperature = 1.0f;   // 0 = greedy deterministic. 1.0 = original. don't set higher
@@ -947,6 +1580,7 @@ int main(int argc, char *argv[]) {
     unsigned long long rng_seed = 0; // seed rng with time by default
     char *mode = "chat";        // generate|chat
     char *system_prompt = NULL; // the (optional) system prompt to use in chat mode
+    char *summary_prompt = NULL;
     int enable_thinking = 0;    // 1 enables thinking
     int ctx_length = 0;         // context length
 
@@ -963,6 +1597,20 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 's') { rng_seed = atoi(argv[i + 1]); }
         else if (argv[i][1] == 'c') { ctx_length = atoi(argv[i + 1]); }
         else if (argv[i][1] == 'i') { prompt = argv[i + 1]; }
+        else if (argv[i][1] == 'f') {
+            char *file_text = read_text_file(argv[i + 1]);
+            if (!file_text) {
+                fprintf(stderr, "Couldn't read summary input file %s\n", argv[i + 1]);
+                return EXIT_FAILURE;
+            }
+            summary_prompt = build_summary_prompt(file_text);
+            free(file_text);
+            if (!summary_prompt) {
+                fprintf(stderr, "Couldn't allocate summary prompt\n");
+                return EXIT_FAILURE;
+            }
+            prompt = summary_prompt;
+        }
         else if (argv[i][1] == 'm') { mode = argv[i + 1]; }
         else if (argv[i][1] == 'y') { system_prompt = argv[i + 1]; }
         else if (argv[i][1] == 'r') { enable_thinking = atoi(argv[i + 1]); }
@@ -1003,5 +1651,6 @@ int main(int argc, char *argv[]) {
     free_sampler(&sampler);
     free_tokenizer(&tokenizer);
     free_transformer(&transformer);
+    free(summary_prompt);
     return 0;
 }

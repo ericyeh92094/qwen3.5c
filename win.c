@@ -131,7 +131,7 @@ int munmap(void *addr, size_t len)
 int mprotect(void *addr, size_t len, int prot)
 {
     uint32_t newProtect = __map_mmap_prot_page(prot);
-    uint32_t oldProtect = 0;
+    DWORD oldProtect = 0;
     
     if (VirtualProtect(addr, len, newProtect, &oldProtect))
         return 0;
@@ -171,6 +171,7 @@ int munlock(const void *addr, size_t len)
     return -1;
 }
 
+#if defined(_MSC_VER)
 // Portable clock_gettime function for Windows
 int clock_gettime(int clk_id, struct timespec *tp) {
     uint32_t ticks = GetTickCount();
@@ -178,3 +179,4 @@ int clock_gettime(int clk_id, struct timespec *tp) {
     tp->tv_nsec = (ticks % 1000) * 1000000;
     return 0;
 }
+#endif

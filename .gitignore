@@ -1,0 +1,20 @@
+# Converted models and generated tokenizer/prompt sidecars
+*.bin
+*.bin.*
+
+# Build outputs
+/runq
+/runq.exe
+*.obj
+*.pdb
+*.ilk
+*.exe
+
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local test input
+/tests/*.TXT
