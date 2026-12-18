@@ -1,0 +1,47 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Q8_0 quantization of one group per workgroup (x = group, z = token), matching the
+// CPU: scale = absmax / 127 and round-half-away-from-zero.
+// push: in_base (floats), in_stride, out_base (words), out_stride
+layout(local_size_x = 64) in;
+
+shared float red[64];
+
+void main() {
+    uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.z, lid = gl_LocalInvocationID.x;
+    uint wpg = GS / 4u;
+    uint outb = pc.p[2] + t * pc.p[3];
+
+    float v[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float m = 0.0;
+    if (lid < wpg) {
+        uint src = pc.p[0] + t * pc.p[1] + g * GS + 4u * lid;
+        for (uint j = 0u; j < 4u; j++) {
+            v[j] = af[src + j];
+            m = max(m, abs(v[j]));
+        }
+    }
+    red[lid] = m;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s)
+            red[lid] = max(red[lid], red[lid + s]);
+        barrier();
+    }
+    float wmax = red[0];
+    float scale = wmax == 0.0 ? 1.0 : wmax / 127.0;
+
+    if (lid < wpg) {
+        uint word = 0u;
+        for (uint j = 0u; j < 4u; j++) {
+            float q = v[j] / scale;
+            int qi = int(sign(q) * floor(abs(q) + 0.5));
+            word |= (uint(qi) & 255u) << (8u * j);
+        }
+        au[outb + g * wpg + lid] = word;
+    }
+    if (lid == 0u)
+        af[outb + QW + g] = scale;
+}

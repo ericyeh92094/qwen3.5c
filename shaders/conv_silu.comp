@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Causal depthwise convolution + SiLU over the linear-attention qkv channels. One thread
+// owns a channel and walks the batch's tokens in order, carrying the conv state.
+// The (CONVK-1)-entry history is a ring buffer indexed by position, so there is no shifting.
+// push: linear_layer_index, tokens, first_position
+// set 1: the layer's quantized conv weights (CONV_DIM * CONVK int8, then scales)
+layout(local_size_x = 64) in;
+layout(std430, set = 1, binding = 0) readonly buffer Weights { uint w[]; };
+
+int conv_q(uint idx) {
+    return bitfieldExtract(int(w[idx >> 2u]), int(8u * (idx & 3u)), 8);
+}
+
+float conv_s(uint idx) {
+    return uintBitsToFloat(w[(CONV_DIM * CONVK) / 4u + idx / GS]);
+}
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= CONV_DIM)
+        return;
+    uint li = pc.p[0], T = pc.p[1], pos0 = pc.p[2];
+    uint hist = CONVK - 1u;
+    uint sb = li * CONV_DIM * hist + c * hist;
+
+    for (uint t = 0u; t < T; t++) {
+        uint at = LQKV_B + t * LQKV_S + c;
+        uint pos = pos0 + t;
+        float cur = af[at];
+        float value = 0.0;
+        for (uint d = 0u; d < hist; d++) {
+            uint wi = c * CONVK + d;
+            value += lin[sb + (pos + d) % hist] * float(conv_q(wi)) * conv_s(wi);
+        }
+        uint wl = c * CONVK + hist;
+        value += cur * float(conv_q(wl)) * conv_s(wl);
+        lin[sb + pos % hist] = cur;
+        af[at] = siluf(value);
+    }
+}

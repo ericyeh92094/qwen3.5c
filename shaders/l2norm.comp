@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// L2-normalizes one query or key head of the linear-attention projection in place.
+// x = head (KEYH query heads, then KEYH key heads), z = token.
+layout(local_size_x = 64) in;
+
+shared float red[64];
+
+void main() {
+    uint wg = gl_WorkGroupID.x, t = gl_WorkGroupID.z, lid = gl_LocalInvocationID.x;
+    uint off = LQKV_B + t * LQKV_S + wg * KEYD;
+
+    float sum = 0.0;
+    for (uint i = lid; i < KEYD; i += 64u) {
+        float v = af[off + i];
+        sum += v * v;
+    }
+    red[lid] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s)
+            red[lid] += red[lid + s];
+        barrier();
+    }
+    float scale = 1.0 / sqrt(red[0] + 1e-6);
+    for (uint i = lid; i < KEYD; i += 64u)
+        af[off + i] *= scale;
+}

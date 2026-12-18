@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Gated delta-rule recurrence, per-head RMS norm and SiLU gate for one value head per
+// workgroup. Thread d owns column d of the (KEYD x VALD) state, so state updates need no
+// synchronization; the batch's tokens are processed in order inside the workgroup.
+// push: linear_layer_index, tokens
+layout(local_size_x = 128) in;
+
+shared float qs[256];
+shared float ks[256];
+shared float vb[256];
+shared float red[128];
+
+float softplusf(float x) { return max(x, 0.0) + log(1.0 + exp(-abs(x))); }
+
+void main() {
+    uint h = gl_WorkGroupID.x, lid = gl_LocalInvocationID.x;
+    uint li = pc.p[0], T = pc.p[1];
+    uint kh = h / (VALH / KEYH);
+    uint sbase = LREC_B + li * VALH * KEYD * VALD + h * KEYD * VALD;
+    float root = sqrt(float(KEYD));
+
+    for (uint t = 0u; t < T; t++) {
+        uint tb = LQKV_B + t * LQKV_S;
+        for (uint i = lid; i < KEYD; i += 128u) {
+            qs[i] = af[tb + kh * KEYD + i];
+            ks[i] = af[tb + KEY_DIM + kh * KEYD + i];
+        }
+        barrier();
+
+        float a = af[LA_B + t * LA_S + h];
+        float b = af[LB_B + t * LB_S + h];
+        float decay_input = -exp(par[P_ALOG + li * VALH + h]) * softplusf(a + par[P_DTB + li * VALH + h]);
+        float decay = exp(decay_input);
+        float beta = sigmoidf(b);
+
+        float ssq = 0.0;
+        for (uint d = lid; d < VALD; d += 128u) {
+            float memory = 0.0;
+            for (uint i = 0u; i < KEYD; i++)
+                memory += lin[sbase + i * VALD + d] * ks[i];
+            float delta = (af[tb + 2u * KEY_DIM + h * VALD + d] - memory) * beta;
+            float output_value = 0.0;
+            for (uint i = 0u; i < KEYD; i++) {
+                uint ix = sbase + i * VALD + d;
+                float cell = lin[ix] * decay + ks[i] * delta;
+                lin[ix] = cell;
+                output_value += cell * qs[i] / root;
+            }
+            vb[d] = output_value;
+            ssq += output_value * output_value;
+        }
+        red[lid] = ssq;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (lid < s)
+                red[lid] += red[lid + s];
+            barrier();
+        }
+        float norm_scale = 1.0 / sqrt(red[0] / float(VALD) + 1e-6);
+
+        for (uint d = lid; d < VALD; d += 128u) {
+            float o = vb[d] * (norm_scale * par[P_LNORM + li * VALD + d]);
+            o *= siluf(af[LZ_B + t * LZ_S + h * VALD + d]);
+            af[tb + 2u * KEY_DIM + h * VALD + d] = o;
+        }
+        barrier();
+    }
+}

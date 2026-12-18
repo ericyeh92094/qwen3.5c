@@ -1,0 +1,68 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Causal attention for one head and one token (x = head, z = token), followed by the
+// Qwen3.5 sigmoid output gate. Token t of the batch sits at position pos0 + t and
+// attends to the whole cache up to and including itself.
+// push: pos0, cache_off (floats, this layer)
+layout(local_size_x = 64) in;
+
+shared float qs[512];
+shared float red[64];
+
+void main() {
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.z, lid = gl_LocalInvocationID.x;
+    uint pos = pc.p[0] + t, cache = pc.p[1];
+    uint kvh = h / (NH / NKV);
+    uint abase = (t * NH + h) * SEQ;
+    uint kvb = cache + kvh * HD;
+
+    for (uint j = lid; j < HD; j += 64u)
+        qs[j] = af[QN_B + t * QN_S + h * HD + j];
+    barrier();
+
+    float m = -3.4e38;
+    for (uint tt = lid; tt <= pos; tt += 64u) {
+        uint kb = kvb + tt * KVDIM;
+        float s = 0.0;
+        for (uint j = 0u; j < HD; j++)
+            s += qs[j] * kc[kb + j];
+        s *= ATT_SCALE;
+        att[abase + tt] = s;
+        m = max(m, s);
+    }
+    red[lid] = m;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s)
+            red[lid] = max(red[lid], red[lid + s]);
+        barrier();
+    }
+    float mx = red[0];
+    barrier();
+
+    float sum = 0.0;
+    for (uint tt = lid; tt <= pos; tt += 64u) {
+        float e = exp(att[abase + tt] - mx);
+        att[abase + tt] = e;
+        sum += e;
+    }
+    red[lid] = sum;
+    memoryBarrierBuffer();
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s)
+            red[lid] += red[lid + s];
+        barrier();
+    }
+    float total = red[0];
+
+    for (uint d = lid; d < HD; d += 64u) {
+        float acc = 0.0;
+        for (uint tt = 0u; tt <= pos; tt++)
+            acc += (att[abase + tt] / total) * vc[kvb + tt * KVDIM + d];
+        float gate = af[QRAW_B + t * QRAW_S + h * 2u * HD + HD + d];
+        af[XB_B + t * XB_S + h * HD + d] = acc * sigmoidf(gate);
+    }
+}

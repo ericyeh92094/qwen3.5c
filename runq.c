@@ -1,4 +1,6 @@
-/* Inference for Qwen-3 Transformer model in pure C, int8 quantized forward pass. */
+/* Inference for Qwen-3 Transformer model in pure C, int8 quantized forward pass.
+ * Build with -DUSE_VULKAN (see `make vulkan`) to run the whole forward pass, with batched
+ * prompt prefill, on a Vulkan compute device. CPU kernels are shared by all builds. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +15,12 @@
 #endif
 #if defined(__AVX2__) || defined(_M_AVX2)
     #include <immintrin.h>
+#endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    #include <arm_neon.h>
+#endif
+#ifdef USE_VULKAN
+    #include "vulkan_backend.h"
 #endif
 #if defined _WIN32
     #include "win.h"
@@ -508,6 +516,20 @@ static inline float matmul_row(QuantizedTensor *x, QuantizedTensor *w, int n, in
         reduced = _mm_hadd_epi32(reduced, reduced);
         reduced = _mm_hadd_epi32(reduced, reduced);
         ival = _mm_cvtsi128_si32(reduced);
+        #elif defined(__aarch64__) && defined(__ARM_NEON)
+        int32x4_t sum = vdupq_n_s32(0);
+        for (; k <= GS - 16; k += 16) {
+            int8x16_t x8 = vld1q_s8(x->q + j + k);
+            int8x16_t w8 = vld1q_s8(w->q + in + j + k);
+            #if defined(__ARM_FEATURE_DOTPROD)
+            sum = vdotq_s32(sum, x8, w8);
+            #else
+            // Widen before summing so pairs containing -128 cannot overflow int16.
+            sum = vpadalq_s16(sum, vmull_s8(vget_low_s8(x8), vget_low_s8(w8)));
+            sum = vpadalq_s16(sum, vmull_s8(vget_high_s8(x8), vget_high_s8(w8)));
+            #endif
+        }
+        ival = vaddvq_s32(sum);
         #endif
         for (; k < GS; k++)
             ival += x->q[j + k] * w->q[in + j + k];
@@ -524,7 +546,11 @@ static inline float dot_f32(const float *a, const float *b, int n) {
     for (; i <= n - 8; i += 8) {
         __m256 av = _mm256_loadu_ps(a + i);
         __m256 bv = _mm256_loadu_ps(b + i);
+        #if defined(__FMA__) || defined(_MSC_VER)
         sum = _mm256_fmadd_ps(av, bv, sum);
+        #else
+        sum = _mm256_add_ps(_mm256_mul_ps(av, bv), sum);
+        #endif
     }
     __m128 low = _mm256_castps256_ps128(sum);
     __m128 high = _mm256_extractf128_ps(sum, 1);
@@ -535,12 +561,44 @@ static inline float dot_f32(const float *a, const float *b, int n) {
     for (; i < n; i++)
         value += a[i] * b[i];
     return value;
+    #elif defined(__aarch64__) && defined(__ARM_NEON)
+    int i = 0;
+    float32x4_t sum = vdupq_n_f32(0.0f);
+    for (; i <= n - 4; i += 4)
+        sum = vfmaq_f32(sum, vld1q_f32(a + i), vld1q_f32(b + i));
+    float value = vaddvq_f32(sum);
+    for (; i < n; i++)
+        value += a[i] * b[i];
+    return value;
     #else
     float value = 0.0f;
     for (int i = 0; i < n; i++)
         value += a[i] * b[i];
     return value;
     #endif
+}
+
+static inline void weighted_sum_f32(float *out, const float *v, float weight, int n) {
+    int i = 0;
+    #if defined(__AVX2__) || defined(_M_AVX2)
+    __m256 weights = _mm256_set1_ps(weight);
+    for (; i <= n - 8; i += 8) {
+        __m256 value = _mm256_loadu_ps(v + i);
+        __m256 output = _mm256_loadu_ps(out + i);
+        #if defined(__FMA__) || defined(_MSC_VER)
+        output = _mm256_fmadd_ps(weights, value, output);
+        #else
+        output = _mm256_add_ps(_mm256_mul_ps(weights, value), output);
+        #endif
+        _mm256_storeu_ps(out + i, output);
+    }
+    #elif defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t weights = vdupq_n_f32(weight);
+    for (; i <= n - 4; i += 4)
+        vst1q_f32(out + i, vfmaq_f32(vld1q_f32(out + i), weights, vld1q_f32(v + i)));
+    #endif
+    for (; i < n; i++)
+        out[i] += weight * v[i];
 }
 
 void matmul(float *xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
@@ -611,7 +669,7 @@ static void l2_normalize(float *x, int size) {
         x[i] *= scale;
 }
 
-float *forward(Transformer *transformer, int token, int pos, int compute_logits) {
+float *forward_cpu(Transformer *transformer, int token, int pos, int compute_logits) {
     Config *p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
@@ -790,20 +848,7 @@ float *forward(Transformer *transformer, int token, int pos, int compute_logits)
                 memset(xb, 0, p->head_dim * sizeof(float));
                 for (int t = 0; t <= pos; t++) {
                     float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * p->head_dim;
-                    #if defined(__AVX2__) || defined(_M_AVX2)
-                    __m256 weight = _mm256_set1_ps(att[t]);
-                    int i = 0;
-                    for (; i <= p->head_dim - 8; i += 8) {
-                        __m256 value = _mm256_loadu_ps(v + i);
-                        __m256 output = _mm256_loadu_ps(xb + i);
-                        _mm256_storeu_ps(xb + i, _mm256_fmadd_ps(weight, value, output));
-                    }
-                    for (; i < p->head_dim; i++)
-                        xb[i] += att[t] * v[i];
-                    #else
-                    for (int i = 0; i < p->head_dim; i++)
-                        xb[i] += att[t] * v[i];
-                    #endif
+                    weighted_sum_f32(xb, v, att[t], p->head_dim);
                 }
                 if (p->version == 2) {
                     for (int i = 0; i < p->head_dim; i++)
@@ -851,6 +896,197 @@ float *forward(Transformer *transformer, int token, int pos, int compute_logits)
     quantize(&s->xq, s->x, p->dim);
     matmul(s->logits, &s->xq, w->wcls, p->dim, p->vocab_size);
     return s->logits;
+}
+
+// ----------------------------------------------------------------------------
+// Vulkan engine: the whole forward pass on the GPU (see vulkan_backend.h)
+
+#ifdef USE_VULKAN
+static int use_vulkan = 0;
+static int vulkan_verify = 0;           // VKQ_VERIFY=1 cross-checks every decoded token on the CPU
+static long verify_steps, verify_top1_match;
+static float verify_max_diff, verify_max_logit;
+
+static VkqTensor **vulkan_upload_array(QuantizedTensor *t, int count, uint64_t n_each, size_t *bytes) {
+    VkqTensor **result = calloc(count > 0 ? count : 1, sizeof(*result));
+    if (!result)
+        return NULL;
+    for (int i = 0; i < count; i++) {
+        result[i] = vkq_upload(t[i].q, t[i].s, n_each);
+        if (!result[i]) {
+            free(result);
+            return NULL;
+        }
+        *bytes += n_each + n_each / GS * sizeof(float);
+    }
+    return result;
+}
+
+static void vulkan_embed(Transformer *t, int token, float *out) {
+    QuantizedTensor *table = t->weights.q_tokens;
+    for (int i = 0; i < t->config.dim; i++) {
+        uint64_t index = (uint64_t)token * t->config.dim + i;
+        out[i] = table->q[index] * table->s[index / GS];
+    }
+}
+
+// Starts the Vulkan device, uploads all weights and builds the GPU engine. Returns 1 on success.
+static int vulkan_enable(Transformer *t) {
+    Config *p = &t->config;
+    TransformerWeights *w = &t->weights;
+    RunState *s = &t->state;
+    if (p->version != 2 || p->n_layers > 32) {
+        fprintf(stderr, "Vulkan: only Qwen3.5 (version 2) checkpoints run on the GPU; using the CPU\n");
+        return 0;
+    }
+    if (vkq_init(GS) != 0) {
+        vkq_shutdown();
+        return 0;
+    }
+    int all_heads = p->n_heads * p->head_dim;
+    int kv_dim = p->n_kv_heads * p->head_dim;
+    int key_total = p->linear_n_key_heads * p->linear_key_head_dim;
+    int value_total = p->linear_n_value_heads * p->linear_value_head_dim;
+    int conv_dim = 2 * key_total + value_total;
+    size_t bytes = 0;
+    VkqModelDesc d;
+    memset(&d, 0, sizeof(d));
+    d.dim = p->dim; d.hidden = p->hidden_dim; d.n_layers = p->n_layers;
+    d.n_heads = p->n_heads; d.n_kv_heads = p->n_kv_heads; d.head_dim = p->head_dim;
+    d.rope_dim = p->rope_dim; d.seq_len = p->seq_len; d.group_size = GS;
+    d.vocab = p->vocab_size; d.n_full = p->n_full_layers; d.n_linear = p->n_linear_layers;
+    d.key_heads = p->linear_n_key_heads; d.value_heads = p->linear_n_value_heads;
+    d.key_dim = p->linear_key_head_dim; d.value_dim = p->linear_value_head_dim;
+    d.conv_k = p->linear_conv_kernel_dim; d.zero_centered = p->zero_centered_norm;
+    d.att_scale = s->attention_scale; d.full_mask = p->full_attention_mask;
+    d.rms_att = w->rms_att_weight; d.rms_ffn = w->rms_ffn_weight; d.rms_final = w->rms_final_weight;
+    d.q_norm = w->q_norm_weights; d.k_norm = w->k_norm_weights;
+    d.a_log = w->linear_A_log; d.dt_bias = w->linear_dt_bias; d.lin_norm = w->linear_norm_weights;
+    d.rope_cos = s->rope_cos; d.rope_sin = s->rope_sin;
+
+    int ok = 1;
+    #define UPLOAD(field, src, count, n_each) \
+        do { if (ok && !(d.field = vulkan_upload_array(src, count, n_each, &bytes))) ok = 0; } while (0)
+    UPLOAD(wq, w->wq, p->n_full_layers, (uint64_t)p->dim * all_heads * 2);
+    UPLOAD(wk, w->wk, p->n_full_layers, (uint64_t)p->dim * kv_dim);
+    UPLOAD(wv, w->wv, p->n_full_layers, (uint64_t)p->dim * kv_dim);
+    UPLOAD(wo, w->wo, p->n_full_layers, (uint64_t)all_heads * p->dim);
+    UPLOAD(lin_qkv, w->linear_qkv, p->n_linear_layers, (uint64_t)p->dim * conv_dim);
+    UPLOAD(lin_z, w->linear_z, p->n_linear_layers, (uint64_t)p->dim * value_total);
+    UPLOAD(lin_b, w->linear_b, p->n_linear_layers, (uint64_t)p->dim * p->linear_n_value_heads);
+    UPLOAD(lin_a, w->linear_a, p->n_linear_layers, (uint64_t)p->dim * p->linear_n_value_heads);
+    UPLOAD(lin_conv, w->linear_conv, p->n_linear_layers, (uint64_t)conv_dim * p->linear_conv_kernel_dim);
+    UPLOAD(lin_out, w->linear_out, p->n_linear_layers, (uint64_t)value_total * p->dim);
+    UPLOAD(w1, w->w1, p->n_layers, (uint64_t)p->dim * p->hidden_dim);
+    UPLOAD(w2, w->w2, p->n_layers, (uint64_t)p->hidden_dim * p->dim);
+    UPLOAD(w3, w->w3, p->n_layers, (uint64_t)p->dim * p->hidden_dim);
+    #undef UPLOAD
+
+    // the classifier may exceed the device's buffer limit, so it is uploaded as row chunks
+    if (ok) {
+        uint64_t row_bytes = (uint64_t)p->dim + (uint64_t)p->dim / GS * sizeof(float);
+        uint64_t rows = vkq.max_buffer / row_bytes;
+        if (rows < 1 || rows > (uint64_t)p->vocab_size)
+            rows = rows < 1 ? 0 : (uint64_t)p->vocab_size;
+        if (rows == 0) {
+            ok = 0;
+        } else {
+            d.cls_chunk_rows = (int)rows;
+            d.cls_chunks = (int)(((uint64_t)p->vocab_size + rows - 1) / rows);
+            d.wcls = calloc(d.cls_chunks, sizeof(*d.wcls));
+            for (int c = 0; ok && c < d.cls_chunks; c++) {
+                uint64_t row0 = (uint64_t)c * rows;
+                uint64_t n_rows = (uint64_t)p->vocab_size - row0;
+                if (n_rows > rows) n_rows = rows;
+                d.wcls[c] = vkq_upload(w->wcls->q + row0 * p->dim, w->wcls->s + row0 * p->dim / GS,
+                                       n_rows * p->dim);
+                if (!d.wcls[c]) ok = 0;
+                else bytes += n_rows * row_bytes;
+            }
+        }
+    }
+    if (!ok || vkq_engine_setup(&d) != 0) {
+        fprintf(stderr, "Vulkan: GPU setup failed; using the CPU\n");
+        vkq_shutdown();
+        return 0;
+    }
+    fprintf(stderr, "Vulkan: using %s, %.1f MiB of weights on the device, batches of %d tokens\n",
+            vkq.device_name, bytes / (1024.0 * 1024.0), VKQ_TB);
+    vulkan_verify = getenv("VKQ_VERIFY") != NULL && atoi(getenv("VKQ_VERIFY")) != 0;
+    use_vulkan = 1;
+    return 1;
+}
+
+static void vulkan_report(void) {
+    if (vulkan_verify && verify_steps > 0)
+        fprintf(stderr, "[vulkan verify] %ld tokens, greedy top-1 agreement %ld/%ld, "
+                "max |logit diff| %.4g (max |logit| %.4g)\n",
+                verify_steps, verify_top1_match, verify_steps, verify_max_diff, verify_max_logit);
+}
+
+// Processes `count` prompt tokens starting at position pos0 in batches of VKQ_TB without
+// computing logits. Returns 1 if the GPU handled them.
+static int vulkan_prefill(Transformer *t, const int *tokens, int count, int pos0) {
+    if (!use_vulkan)
+        return 0;
+    int dim = t->config.dim;
+    float *embeddings = malloc((size_t)VKQ_TB * dim * sizeof(float));
+    if (!embeddings)
+        return 0;
+    int done = 0;
+    while (done < count) {
+        int batch = count - done < VKQ_TB ? count - done : VKQ_TB;
+        for (int i = 0; i < batch; i++)
+            vulkan_embed(t, tokens[done + i], embeddings + (size_t)i * dim);
+        if (vkq_forward(embeddings, batch, pos0 + done, 0, NULL) != 0) {
+            fprintf(stderr, "Vulkan: batched prefill failed\n");
+            exit(EXIT_FAILURE);
+        }
+        if (vulkan_verify)
+            for (int i = 0; i < batch; i++)
+                forward_cpu(t, tokens[done + i], pos0 + done + i, 0);
+        done += batch;
+    }
+    free(embeddings);
+    return 1;
+}
+#endif
+
+float *forward(Transformer *transformer, int token, int pos, int compute_logits) {
+    #ifdef USE_VULKAN
+    if (use_vulkan) {
+        RunState *s = &transformer->state;
+        int vocab = transformer->config.vocab_size;
+        float *embedding = s->x;
+        if (vulkan_verify)
+            embedding = malloc((size_t)transformer->config.dim * sizeof(float));
+        vulkan_embed(transformer, token, embedding);
+        float *gpu_logits = vulkan_verify && compute_logits ? malloc((size_t)vocab * sizeof(float)) : s->logits;
+        if (vkq_forward(embedding, 1, pos, compute_logits, gpu_logits) != 0) {
+            fprintf(stderr, "Vulkan: forward pass failed\n");
+            exit(EXIT_FAILURE);
+        }
+        if (!vulkan_verify)
+            return compute_logits ? s->logits : NULL;
+        free(embedding);
+        float *cpu_logits = forward_cpu(transformer, token, pos, compute_logits);
+        if (cpu_logits) {
+            int gpu_best = 0, cpu_best = 0;
+            for (int i = 0; i < vocab; i++) {
+                float diff = fabsf(gpu_logits[i] - cpu_logits[i]);
+                if (diff > verify_max_diff) verify_max_diff = diff;
+                if (fabsf(cpu_logits[i]) > verify_max_logit) verify_max_logit = fabsf(cpu_logits[i]);
+                if (gpu_logits[i] > gpu_logits[gpu_best]) gpu_best = i;
+                if (cpu_logits[i] > cpu_logits[cpu_best]) cpu_best = i;
+            }
+            verify_steps++;
+            verify_top1_match += gpu_best == cpu_best;
+            free(gpu_logits);
+        }
+        return cpu_logits;
+    }
+    #endif
+    return forward_cpu(transformer, token, pos, compute_logits);
 }
 
 // ----------------------------------------------------------------------------
@@ -1240,6 +1476,17 @@ void generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, 
     int token = prompt_tokens[0]; // kick off with the first token in the prompt
     int pos = 0;     // position in the sequence
 
+    #ifdef USE_VULKAN
+    // run all but the last prompt token through the GPU in batches
+    if (num_prompt_tokens > 1 && vulkan_prefill(transformer, prompt_tokens, num_prompt_tokens - 1, 0)) {
+        for (int i = 0; i < num_prompt_tokens - 1; i++)
+            printf("%s", decode(tokenizer, prompt_tokens[i]));
+        fflush(stdout);
+        pos = num_prompt_tokens - 1;
+        token = prompt_tokens[pos];
+    }
+    #endif
+
     while (pos < transformer->config.seq_len) {
         // forward the transformer to get logits for the next token
         float *logits = forward(transformer, token, pos, pos >= num_prompt_tokens - 1);
@@ -1499,6 +1746,11 @@ void chat(Transformer *transformer, Tokenizer *tokenizer, Sampler *sampler, char
                 .prompt_tokens = num_prompt_tokens,
             };
             stats_reported = 0;
+            #ifdef USE_VULKAN
+            if (num_prompt_tokens > 1 &&
+                vulkan_prefill(transformer, prompt_tokens, num_prompt_tokens - 1, 0))
+                pos = num_prompt_tokens - 1;
+            #endif
         }
 
         // determine the token to pass into the transformer next
@@ -1564,11 +1816,15 @@ void error_usage() {
     fprintf(stderr, "  -f <file>   summarize a Windows text file, including multiple lines\n");
     fprintf(stderr, "  -y <string> system prompt in chat mode, default is none\n");
     fprintf(stderr, "  -r <int>    reasoning mode, 0 (default) = no thinking, 1 = thinking\n");
+    #ifdef USE_VULKAN
+    fprintf(stderr, "  -g <int>    run the whole forward pass on a Vulkan GPU, 1 (default) = on, 0 = CPU only\n");
+    fprintf(stderr, "              (VKQ_DEVICE=<index> selects a device, VKQ_VERIFY=1 cross-checks against the CPU)\n");
+    #endif
     exit(EXIT_FAILURE);
 }
 
 int main(int argc, char *argv[]) {
-    #ifdef _OPENMP
+    #if defined(_OPENMP) && !defined(__aarch64__) && !defined(__arm__)
     if (getenv("OMP_NUM_THREADS") == NULL)
         omp_set_num_threads(10);
     #endif
@@ -1583,6 +1839,7 @@ int main(int argc, char *argv[]) {
     char *summary_prompt = NULL;
     int enable_thinking = 0;    // 1 enables thinking
     int ctx_length = 0;         // context length
+    int want_vulkan = 1;        // -g 0 disables the Vulkan backend in USE_VULKAN builds
 
     // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
@@ -1614,6 +1871,7 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 'm') { mode = argv[i + 1]; }
         else if (argv[i][1] == 'y') { system_prompt = argv[i + 1]; }
         else if (argv[i][1] == 'r') { enable_thinking = atoi(argv[i + 1]); }
+        else if (argv[i][1] == 'g') { want_vulkan = atoi(argv[i + 1]); }
         else { error_usage(); }
     }
 
@@ -1625,6 +1883,12 @@ int main(int argc, char *argv[]) {
     // build the Transformer via the model .bin file
     Transformer transformer;
     build_transformer(&transformer, checkpoint_path, ctx_length);
+    #ifdef USE_VULKAN
+    if (want_vulkan && !vulkan_enable(&transformer))
+        fprintf(stderr, "Vulkan unavailable; using CPU kernels\n");
+    #else
+    (void)want_vulkan;
+    #endif
 
     // build the Tokenizer via the tokenizer .bin file
     Tokenizer tokenizer;
@@ -1650,6 +1914,10 @@ int main(int argc, char *argv[]) {
     // memory and file handles cleanup
     free_sampler(&sampler);
     free_tokenizer(&tokenizer);
+    #ifdef USE_VULKAN
+    vulkan_report();
+    vkq_shutdown();
+    #endif
     free_transformer(&transformer);
     free(summary_prompt);
     return 0;

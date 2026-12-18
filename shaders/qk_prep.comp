@@ -1,0 +1,59 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Per-head RMS norm + rotary embedding of the full-attention q and k, and the write of
+// k and v into the KV cache. x = head (NH query heads, then NKV key heads), z = token.
+// The raw q projection is laid out per head as [query(HD), gate(HD)].
+// push: pos0, cache_off (floats, this layer), full_layer_index
+layout(local_size_x = 64) in;
+
+shared float sh[512];
+shared float red[64];
+
+void main() {
+    uint wg = gl_WorkGroupID.x, t = gl_WorkGroupID.z, lid = gl_LocalInvocationID.x;
+    uint pos = pc.p[0] + t, cache = pc.p[1], fl = pc.p[2];
+    bool isq = wg < NH;
+    uint head = isq ? wg : wg - NH;
+    uint src = isq ? QRAW_B + t * QRAW_S + head * HD * 2u : KF_B + t * KF_S + head * HD;
+    uint wbase = (isq ? P_QNORM : P_KNORM) + fl * HD;
+    float zc = ZC != 0u ? 1.0 : 0.0;
+
+    float ss = 0.0;
+    for (uint j = lid; j < HD; j += 64u) {
+        float v = af[src + j];
+        sh[j] = v;
+        ss += v * v;
+    }
+    red[lid] = ss;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s)
+            red[lid] += red[lid + s];
+        barrier();
+    }
+    float scale = 1.0 / sqrt(red[0] / float(HD) + 1e-6);
+    for (uint j = lid; j < HD; j += 64u)
+        sh[j] = (par[wbase + j] + zc) * (scale * sh[j]);
+    barrier();
+
+    uint half_ = ROPE_DIM / 2u;
+    uint rope = pos * half_;
+    for (uint j = lid; j < HD; j += 64u) {
+        float o = sh[j];
+        if (j < half_) {
+            o = sh[j] * par[P_COS + rope + j] - sh[j + half_] * par[P_SIN + rope + j];
+        } else if (j < ROPE_DIM) {
+            uint jj = j - half_;
+            o = sh[jj] * par[P_SIN + rope + jj] + sh[j] * par[P_COS + rope + jj];
+        }
+        if (isq) {
+            af[QN_B + t * QN_S + head * HD + j] = o;
+        } else {
+            uint dst = cache + pos * KVDIM + head * HD + j;
+            kc[dst] = o;
+            vc[dst] = af[V_B + t * V_S + head * HD + j];
+        }
+    }
+}

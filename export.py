@@ -32,14 +32,14 @@ from jinja2 import Template
 def serialize_fp32(file, tensor):
     """writes one fp32 tensor to file that is open in wb mode"""
     d = tensor.detach().cpu().view(-1).to(torch.float32).numpy()
-    b = struct.pack(f"{len(d)}f", *d)
+    b = d.tobytes()
     file.write(b)
 
 
 def serialize_int8(file, tensor):
     """writes one int8 tensor to file that is open in wb mode"""
     d = tensor.detach().cpu().view(-1).numpy().astype(np.int8)
-    b = struct.pack(f"{len(d)}b", *d)
+    b = d.tobytes()
     file.write(b)
 
 

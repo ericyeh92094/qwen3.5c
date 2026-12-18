@@ -23,28 +23,116 @@ and performance.
 
 ## Step 1: checkout and build
 
-First, checkout this repo and build it. I recommend the OpenMP version if your toolchain supports it, as it supports multiple CPU
-cores for dramatically improved performance:
+Clone this repository and build on the target machine with a C compiler and
+GNU Make:
 
 ```aiignore
-git clone https://github.com/adriancable/qwen3.c
-cd qwen3.c
-make openmp
+git clone https://github.com/ericyeh92094/qwen3.5c.git
+cd qwen3.5c
+make
 ```
 
-(To build without OpenMP, just run `make` without the `openmp` argument.)
+The default build has no OpenMP or GPU dependency. The shared `runq.c` selects
+AVX2 on x86 when enabled by the compiler, NEON on AArch64, and scalar kernels
+otherwise. CPU features are selected at compile time, not at runtime. Use
+`make CC=clang` to select another compiler; `CPPFLAGS`, `CFLAGS`, `LDFLAGS`,
+and `LDLIBS` can be supplied for local builds or cross-compilation.
 
-On recent Intel CPUs, the `intel` target enables AVX2/FMA explicitly. For an
-i7-14700, use the eight performance cores as a good starting point:
+For multiple cores, `make openmp` uses OpenMP and `-march=native`: the resulting
+binary is intended for the build machine, not necessarily other CPUs. The
+compiler and OpenMP runtime must be installed. For a portable binary, use
+`make` or choose explicit target flags appropriate to every destination CPU.
+Run `make test` to check the CPU kernels; pass the same architecture flags in
+`CFLAGS` when testing a specialized build.
+
+On x86-64 CPUs supporting both AVX2 and FMA, `make intel` enables those
+instructions and OpenMP. It is not safe to run on CPUs lacking either feature.
+For example:
 
 ```aiignore
 make intel
 OMP_NUM_THREADS=10 OMP_PROC_BIND=close ./runq Qwen3.5-0.8B.bin
 ```
 
-Windows MSVC builds use AVX2 and OpenMP via `build_msvc.bat`. The runtime
-defaults to 10 OpenMP threads on an i7-14700; override it with
-`OMP_NUM_THREADS` when benchmarking another CPU.
+Windows MSVC builds use AVX2 and OpenMP via `build_msvc.bat` and require a
+compatible CPU. Non-ARM OpenMP builds default to 10 threads unless
+`OMP_NUM_THREADS` is set; set it explicitly for your machine.
+
+### ARM64 and Rockchip RK3588
+
+Use a 64-bit Linux userspace and an AArch64 GCC toolchain (on Debian/Ubuntu:
+`sudo apt install build-essential libgomp1`). For a portable ARM64 build:
+
+```aiignore
+make arm64
+OMP_NUM_THREADS=4 ./runq Qwen3.5-0.8B.bin
+```
+
+For RK3588/RK3588S boards, enable the int8 dot-product instructions supported by
+both their Cortex-A76 and Cortex-A55 cores:
+
+```aiignore
+make rk3588
+OMP_NUM_THREADS=4 OMP_PROC_BIND=close OMP_PLACES=cores ./runq Qwen3.5-0.8B.bin
+```
+
+ARM64 builds use NEON for Q8 matrix multiplication, attention dot products, and
+weighted value accumulation. The `rk3588` target additionally uses `SDOT`; do not
+run that binary on ARM CPUs without dot-product support. The `arm64` target uses
+widening NEON multiplies instead. Neither target requires SVE, a GPU, or the NPU (an optional Vulkan build is described below).
+For a single-threaded build without OpenMP, `make` also enables baseline NEON
+automatically on AArch64.
+
+On ARM, the OpenMP runtime chooses the default thread count rather than forcing
+10 threads. Benchmark four versus eight threads on RK3588; memory bandwidth,
+cooling, and the mix of big/little cores affect the best setting. For big-core-only
+execution, use `taskset -c <big-core-list>` before `./runq`, selecting CPU IDs from
+your board's topology rather than assuming a fixed numbering.
+
+Cross-compile from Linux with `make rk3588 CC=aarch64-linux-gnu-gcc` (or use
+`arm64` for other ARMv8-A CPUs). Copy the executable and exported model/sidecars
+to the board; the target needs a compatible libc and OpenMP runtime.
+
+### Vulkan GPU offload (experimental)
+
+[runq.c](runq.c) can run the whole forward pass on a Vulkan 1.0 compute device (e.g. the
+RK3588 Mali-G610 with libmali). Each layer is recorded as GPU kernels (norms, Q8 matvecs,
+attention, gated-delta recurrence, SwiGLU) into one command buffer per batch of up to 8
+tokens, so prompt prefill is batched and decode needs a single submit per token. Only
+embedding lookup and sampling stay on the CPU. The same [runq.c](runq.c) is used
+for CPU-only and Vulkan builds; do not maintain a separate CPU copy.
+
+```aiignore
+sudo apt install libvulkan-dev libvulkan1 mesa-vulkan-drivers vulkan-tools glslang-tools
+make rk3588-vulkan          # or: make vulkan
+./runq Qwen3.5-0.8B.bin -c 256   # prints "Vulkan: using <device> ..." on stderr
+./runq Qwen3.5-0.8B.bin -g 0     # CPU kernels only
+```
+
+- Falls back to the CPU automatically if no GPU is found, setup fails, or the model is
+  not supported (version-2 models only, head dim <= 512). Use `-c` to limit the context:
+  the GPU KV cache is allocated for the full context.
+- Software devices (llvmpipe) are skipped unless `VKQ_DEVICE=<index>` is set (index from
+  `vulkaninfo --summary`; on the RK3588 test board Mali = 0, llvmpipe = 1).
+- Mali setup: install a libmali g24p0 Valhall userspace driver, register it with a Vulkan
+  ICD json in `~/.local/share/vulkan/icd.d/`, and add your user to the `video` and
+  `render` groups (re-login, or run via `sg video -c "..."`).
+- `VKQ_VERIFY=1` runs the CPU forward alongside the GPU and reports top-1 agreement and
+  the max logit difference.
+- Measured on RK3588 (Qwen3.5-0.8B): GPU prefill ~31 tok/s vs CPU ~26, but GPU decode
+  ~9 tok/s vs CPU ~21, since the CPU path is already memory-bandwidth efficient. Use the
+  CPU build for decode-heavy workloads.
+- After editing anything in `shaders/`, run `make shader` (needs `glslangValidator`) to
+  regenerate `vulkan_shaders.h`.
+- `make test-vulkan MODEL=Qwen3.5-0.8B.bin` reports GPU-vs-CPU verification
+  results; inspect the reported agreement and differences.
+
+Kernel regression tests require no model or Python dependencies:
+
+```aiignore
+make test CFLAGS="-march=armv8-a -fopenmp"
+make test CFLAGS="-march=armv8.2-a+dotprod -fopenmp"
+```
 
 ## Step 2: download and convert a model
 
@@ -54,19 +142,25 @@ Install any needed Python dependencies for the HuggingFace export utility:
 pip install -r requirements.txt
 ```
 
+Model files and their tokenizer/template sidecars are not included in the
+repository. Generate them on the target machine or copy all of the generated
+files together from another machine.
+
 Then pick a dense (no Mixture-of-Experts) unquantized (not GGUF) Qwen3 or
 Qwen3.5 model from HuggingFace. The recommended baseline is the 0.8B Qwen3.5
 text model:
 
 Run the Python 3 export tool (will take around 10 minutes) to download the model from HuggingFace and convert to qwen3.c's quantized checkpoint format, storing in
-a file called `Qwen3-4B.bin`:
+a file called `Qwen3.5-0.8B.bin`:
 
 ```aiignore
 python export.py Qwen3.5-0.8B.bin Qwen/Qwen3.5-0.8B
 ```
 
 The exporter reads the Qwen3.5 text tower lazily and does not export the vision
-weights. Existing version-1 Qwen3 checkpoints remain supported.
+weights. Tensor serialization writes array bytes directly to avoid large Python
+scalar allocations when converting multi-billion-parameter models. Existing
+version-1 Qwen3 checkpoints remain supported.
 
 ## Step 3: run and enjoy
 

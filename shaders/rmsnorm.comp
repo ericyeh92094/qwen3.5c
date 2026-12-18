@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// RMS norm of one token per workgroup (z = token); in-place use is allowed.
+// push: in_base, in_stride, out_base, out_stride, n, weight_off, zero_centered
+layout(local_size_x = 256) in;
+
+shared float red[256];
+
+void main() {
+    uint t = gl_WorkGroupID.z, lid = gl_LocalInvocationID.x;
+    uint inb = pc.p[0] + t * pc.p[1], outb = pc.p[2] + t * pc.p[3];
+    uint n = pc.p[4], wo = pc.p[5];
+    float zc = pc.p[6] != 0u ? 1.0 : 0.0;
+
+    float ss = 0.0;
+    for (uint i = lid; i < n; i += 256u) {
+        float v = af[inb + i];
+        ss += v * v;
+    }
+    red[lid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s)
+            red[lid] += red[lid + s];
+        barrier();
+    }
+    float scale = 1.0 / sqrt(red[0] / float(n) + 1e-6);
+    for (uint i = lid; i < n; i += 256u)
+        af[outb + i] = (par[wo + i] + zc) * (scale * af[inb + i]);
+}

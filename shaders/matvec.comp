@@ -1,0 +1,69 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Q8_0 matrix-vector product for up to 8 tokens at once. A 64-thread workgroup computes
+// 4 output rows (16 threads per row); every thread loads 16 weights (one uvec4) per step,
+// so each weight is read once for all tokens of the batch.
+// Weights: n*d int8 values followed by (n*d)/GS float scales (set 1); n % 16 == 0.
+// push: n, d, w_scale_off(words), x_off, x_stride, out_off, out_stride, grid_w, tokens, add
+layout(local_size_x = 64) in;
+layout(std430, set = 1, binding = 0) readonly buffer Weights { uvec4 w4[]; };
+
+shared float partial[8][64];
+
+int dot4(uint a, uint b) {
+    int sum = 0;
+    for (int i = 0; i < 4; i++)
+        sum += bitfieldExtract(int(a), 8 * i, 8) * bitfieldExtract(int(b), 8 * i, 8);
+    return sum;
+}
+
+void main() {
+    uint n = pc.p[0], d = pc.p[1], wso = pc.p[2], xo = pc.p[3], xs = pc.p[4];
+    uint oo = pc.p[5], os = pc.p[6], gw = pc.p[7], T = pc.p[8], add = pc.p[9];
+    uint lid = gl_LocalInvocationID.x, lane = lid & 15u, slot = lid >> 4u;
+    uint row = (gl_WorkGroupID.y * gw + gl_WorkGroupID.x) * 4u + slot;
+    bool valid = row < d;
+    uint rowc = valid ? row : 0u;
+
+    uint steps = n / 16u, groups = n / GS, per_group = GS / 16u;
+    float acc[8];
+    for (uint t = 0u; t < 8u; t++)
+        acc[t] = 0.0;
+
+    for (uint i = lane; i < steps; i += 16u) {
+        uvec4 ww = w4[rowc * steps + i];
+        uint g = i / per_group;
+        uint sw = wso + rowc * groups + g;
+        float ws = uintBitsToFloat(w4[sw >> 2u][sw & 3u]);
+        for (uint t = 0u; t < 8u; t++) {
+            if (t < T) {
+                uint xb = xo + t * xs;
+                uint xi = xb + 4u * i;
+                int sum = dot4(ww.x, au[xi]) + dot4(ww.y, au[xi + 1u])
+                        + dot4(ww.z, au[xi + 2u]) + dot4(ww.w, au[xi + 3u]);
+                acc[t] += float(sum) * (ws * uintBitsToFloat(au[xb + QW + g]));
+            }
+        }
+    }
+
+    for (uint t = 0u; t < 8u; t++)
+        partial[t][lid] = acc[t];
+    barrier();
+    for (uint s = 8u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            for (uint t = 0u; t < 8u; t++)
+                partial[t][lid] += partial[t][lid + s];
+        }
+        barrier();
+    }
+    if (valid && lane < T) {
+        float r = partial[lane][slot * 16u];
+        uint idx = oo + lane * os + row;
+        if (add != 0u)
+            af[idx] += r;
+        else
+            af[idx] = r;
+    }
+}

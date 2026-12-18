@@ -1,6 +1,9 @@
+import io
 import json
 import os
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -9,6 +12,39 @@ import torch
 from safetensors.torch import save_file
 
 import export
+
+
+class TensorSerializationTest(unittest.TestCase):
+    def test_preserves_checkpoint_tensor_bytes(self):
+        output = io.BytesIO()
+        export.serialize_fp32(output, torch.tensor(
+            [[1.5, -2.25], [0.0, 65536.0]], dtype=torch.float64,
+        ))
+        self.assertEqual(output.getvalue(), struct.pack("4f", 1.5, -2.25, 0.0, 65536.0))
+
+        output = io.BytesIO()
+        export.serialize_int8(output, torch.tensor([[-128, -1], [0, 127]], dtype=torch.int8))
+        self.assertEqual(output.getvalue(), struct.pack("4b", -128, -1, 0, 127))
+
+    @unittest.skipUnless(os.path.exists("/proc/self/statm"), "requires Linux memory accounting")
+    def test_large_int8_serialization_has_bounded_memory(self):
+        subprocess.run([sys.executable, "-c", """
+import io
+import os
+from pathlib import Path
+import resource
+import torch
+import export
+
+torch.set_num_threads(1)
+tensor = torch.full((4_000_000,), -127, dtype=torch.int8)
+virtual_bytes = int(Path("/proc/self/statm").read_text().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+_, hard_limit = resource.getrlimit(resource.RLIMIT_AS)
+resource.setrlimit(resource.RLIMIT_AS, (virtual_bytes + 64 * 1024 * 1024, hard_limit))
+output = io.BytesIO()
+export.serialize_int8(output, tensor)
+assert output.getvalue() == b"\\x81" * tensor.numel()
+"""], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), check=True)
 
 
 class _Backend:
