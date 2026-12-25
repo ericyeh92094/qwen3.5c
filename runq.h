@@ -23,7 +23,8 @@ typedef enum rq_status {
     RQ_BUSY,
     RQ_INVALID_STATE,
     RQ_CANCELLED,
-    RQ_DONE
+    RQ_DONE,
+    RQ_CONTEXT_OVERFLOW
 } rq_status;
 
 typedef enum rq_prompt_format {
@@ -31,6 +32,26 @@ typedef enum rq_prompt_format {
     RQ_PROMPT_CHAT = 1
 } rq_prompt_format;
 
+/* Callers set struct_size to sizeof the struct before passing it in. */
+typedef struct rq_model_info {
+    size_t struct_size;
+    uint32_t abi_version;
+    int checkpoint_version;
+    int vocab_size;
+    int context_length;
+    uint64_t mapped_bytes;  /* checkpoint size; read-only file mapping */
+    uint64_t session_bytes; /* heap reserved by each session, excluding prompt tokens */
+} rq_model_info;
+
+typedef struct rq_progress {
+    size_t struct_size;
+    size_t prompt_tokens;
+    size_t prefilled_tokens;
+    size_t generated_tokens;
+} rq_progress;
+
+/* Model and session calls belong to one owner thread, except rq_session_cancel.
+ * context_length 0 selects the checkpoint maximum; larger values are rejected. */
 rq_status rq_model_open(
     const char *checkpoint_path,
     int context_length,
@@ -40,6 +61,17 @@ rq_status rq_model_open(
 /* Returns RQ_BUSY while any session still refers to the model. */
 rq_status rq_model_close(rq_model *model);
 int rq_model_context_length(const rq_model *model);
+rq_status rq_model_get_info(const rq_model *model, rq_model_info *info);
+/* Counts tokens after template rendering, exactly as rq_session_start would. */
+rq_status rq_model_count_tokens(
+    rq_model *model,
+    const char *prompt,
+    size_t prompt_length,
+    const char *system_prompt,
+    size_t system_prompt_length,
+    rq_prompt_format format,
+    size_t *token_count
+);
 
 rq_status rq_session_create(
     rq_model *model,
@@ -49,7 +81,10 @@ rq_status rq_session_create(
     rq_session **out_session
 );
 rq_status rq_session_destroy(rq_session *session);
+/* Clears the KV, convolution and recurrent state, RNG, prompt and cancellation. */
 rq_status rq_session_reset(rq_session *session);
+/* Resets the session first, which also drops a cancellation requested earlier.
+ * RQ_CONTEXT_OVERFLOW means the prompt plus max_new_tokens does not fit. */
 rq_status rq_session_start(
     rq_session *session,
     const char *prompt,
@@ -65,13 +100,18 @@ rq_status rq_session_prefill(
     size_t max_tokens,
     size_t *processed_tokens
 );
-/* Returns one generated non-special token; token_text is borrowed until model close. */
+/* Returns one generated token, or RQ_DONE at an end token or the token budget.
+ * token_text is borrowed until model close and may be a partial UTF-8 sequence. */
 rq_status rq_session_next(
     rq_session *session,
     int *token_id,
     const char **token_text,
     size_t *token_text_length
 );
+rq_status rq_session_get_progress(const rq_session *session, rq_progress *progress);
+/* Borrows the logits of the latest step until the next session call. With a non-zero
+ * temperature they are only available between prefill and the first rq_session_next. */
+rq_status rq_session_logits(const rq_session *session, const float **logits, size_t *count);
 /* May be called from a cancellation thread while the session remains alive. */
 rq_status rq_session_cancel(rq_session *session);
 

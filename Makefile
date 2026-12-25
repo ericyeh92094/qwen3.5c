@@ -22,7 +22,7 @@ runq-library.o: runq.c runq.h
 librunq.a: runq-library.o
 	$(AR) rcs $@ $<
 
-runq-library-test: tests/test_runq_library.c librunq.a runq.h
+runq-library-test: tests/test_runq_library.c tests/fixture.h librunq.a runq.h
 	$(CC) -O3 $(CPPFLAGS) $(CFLAGS) -D_FILE_OFFSET_BITS=64 -I. tests/test_runq_library.c librunq.a $(LDFLAGS) $(LDLIBS) -lm -o $@
 
 # https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html
@@ -98,6 +98,13 @@ test: tests/test_runq_kernels.c tests/test_runq_library.c runq.c runq.h runq-lib
 	$(CC) -O3 $(CPPFLAGS) $(CFLAGS) -D_FILE_OFFSET_BITS=64 tests/test_runq_kernels.c $(LDFLAGS) $(LDLIBS) -lm -o runq-test
 	./runq-test
 	./runq-library-test
+
+# Bit-exact comparison of the library and CLI against a pre-library commit, using the same
+# compiler and flags. Without CHECKPOINT it uses generated random-weight fixtures.
+REFERENCE ?= cd5d8653f3c4b41d6a748dde8a1d53e2652facf1
+.PHONY: compare-reference
+compare-reference:
+	CC="$(CC)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" REFERENCE="$(REFERENCE)" sh tests/compare_reference.sh $(CHECKPOINT)
 
 .PHONY: win64
 win64:

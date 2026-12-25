@@ -53,6 +53,10 @@ backend. Link the math library (`-lm`) and use the same target-specific
 `CFLAGS`, `LDFLAGS`, and `LDLIBS` used to build the library. The public C API
 is provisional (`RQ_ABI_VERSION` 1).
 
+`CMakeLists.txt` builds the same library on Linux, macOS and Windows (MSVC) and
+installs a `runq::runq` CMake package. Pass `-DRUNQ_OPENMP=ON` for multithreaded
+kernels, and target flags such as `-march=armv8.2-a+dotprod` through `CMAKE_C_FLAGS`.
+
 The model owns the shared checkpoint weights and tokenizer. Each session owns
 its inference state and sampler, so sessions can be interleaved on one owner
 thread. Close a model only after destroying all its sessions; otherwise
@@ -61,10 +65,15 @@ intended to be called from a separate cancellation thread while that session
 remains alive. `rq_session_prefill` bounds each prefill call by the requested
 token count, and `rq_session_next` returns one generated token at a time. The
 token text is borrowed from the model and remains valid until it is closed.
+`rq_model_get_info` reports the mapped checkpoint size and the memory each session
+reserves, and `rq_model_count_tokens` measures a rendered prompt before it is started.
 
 The checkpoint must be in this engine's exported format and have the tokenizer
 and prompt-template sidecars required by the selected tokenizer mode. Build and
-run the focused kernel and API tests with `make test`.
+run the kernel and API tests with `make test`; they use generated random-weight
+checkpoints. `make compare-reference` checks that the library and CLI reproduce the
+logits, sampled tokens and text of the engine before the library was added, bit for
+bit. To compare a real model, use `make compare-reference CHECKPOINT=/path/to/model.bin`.
 
 On x86-64 CPUs supporting both AVX2 and FMA, `make intel` enables those
 instructions and OpenMP. It is not safe to run on CPUs lacking either feature.

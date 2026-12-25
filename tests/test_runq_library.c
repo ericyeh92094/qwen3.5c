@@ -1,7 +1,7 @@
 #include "../runq.h"
+#include "fixture.h"
 
-#include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 
 #ifdef _WIN32
 #include <process.h>
@@ -11,71 +11,277 @@
 #define runq_getpid getpid
 #endif
 
-static int check(int condition, const char *name) {
-    if (condition)
-        return 1;
-    fprintf(stderr, "runq library test failed: %s\n", name);
-    return 0;
+enum { MAX_STEPS = 24 };
+
+typedef struct {
+    int count;
+    int tokens[MAX_STEPS];
+    float logits[MAX_STEPS][FIXTURE_VOCAB];
+} Trace;
+
+static int failures;
+static char path[128];
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #condition); \
+        failures++; \
+    } \
+} while (0)
+
+static const char prompt_a[] = "hello world";
+static const char prompt_b[] = "a different, longer prompt";
+
+static rq_status start(rq_session *session, const char *prompt) {
+    return rq_session_start(session, prompt, strlen(prompt), NULL, 0, RQ_PROMPT_RAW, MAX_STEPS);
+}
+
+static int step(rq_session *session, Trace *trace) {
+    const char *text;
+    size_t length, count;
+    const float *logits;
+    int token;
+    if (trace->count == MAX_STEPS || rq_session_next(session, &token, &text, &length) != RQ_OK)
+        return 0;
+    CHECK(rq_session_logits(session, &logits, &count) == RQ_OK && count == FIXTURE_VOCAB);
+    if (logits)
+        memcpy(trace->logits[trace->count], logits, sizeof(trace->logits[0]));
+    trace->tokens[trace->count++] = token;
+    return 1;
+}
+
+static void prefill(rq_session *session, size_t chunk) {
+    size_t processed;
+    rq_status status;
+    while ((status = rq_session_prefill(session, chunk, &processed)) == RQ_OK)
+        CHECK(processed == chunk);
+    CHECK(status == RQ_DONE);
+}
+
+static void run(rq_session *session, const char *prompt, size_t chunk, Trace *trace) {
+    memset(trace, 0, sizeof(*trace));
+    CHECK(start(session, prompt) == RQ_OK);
+    prefill(session, chunk);
+    while (step(session, trace)) {}
+}
+
+static int same(const Trace *a, const Trace *b) {
+    return a->count == b->count && memcmp(a->tokens, b->tokens, sizeof(a->tokens)) == 0 &&
+        memcmp(a->logits, b->logits, sizeof(a->logits)) == 0;
+}
+
+static void test_inference(int version) {
+    static Trace a, b, other;
+    rq_model *model = NULL;
+    rq_session *first = NULL, *second = NULL;
+    rq_model_info info = {sizeof(info), 0, 0, 0, 0, 0, 0};
+    rq_progress progress = {sizeof(progress), 0, 0, 0};
+    size_t processed, count;
+    const float *logits;
+    const char *text;
+    int token;
+
+    CHECK(fixture_write(path, version));
+    CHECK(rq_model_open(path, 0, 0, &model) == RQ_OK);
+    if (!model)
+        return;
+    CHECK(rq_model_get_info(model, &info) == RQ_OK);
+    CHECK(info.checkpoint_version == version && info.vocab_size == FIXTURE_VOCAB);
+    CHECK(info.context_length == FIXTURE_SEQ);
+    CHECK(info.session_bytes > 2 * sizeof(float) * FIXTURE_SEQ * FIXTURE_HEAD_DIM);
+    CHECK(rq_session_create(model, 7, 0.0f, 1.0f, &first) == RQ_OK);
+    CHECK(rq_session_create(model, 7, 0.0f, 1.0f, &second) == RQ_OK);
+    if (!first || !second)
+        return;
+    CHECK(rq_model_close(model) == RQ_BUSY);
+    CHECK(rq_session_prefill(first, 1, &processed) == RQ_INVALID_STATE);
+    CHECK(rq_session_logits(first, &logits, &count) == RQ_INVALID_STATE);
+
+    run(first, prompt_a, 1000, &a);
+    run(second, prompt_b, 1000, &b);
+    CHECK(a.count > 4 && b.count > 4);
+    CHECK(!same(&a, &b));
+    if (a.count == MAX_STEPS)
+        CHECK(rq_session_next(first, &token, &text, &processed) == RQ_DONE);
+
+    /* chunking must not change results, and dirty state must not leak into the next prompt */
+    run(first, prompt_b, 1, &other);
+    CHECK(same(&other, &b));
+    run(first, prompt_a, 3, &other);
+    CHECK(same(&other, &a));
+
+    /* interleaved sessions behave like isolated ones */
+    static Trace mixed_a, mixed_b;
+    memset(&mixed_a, 0, sizeof(mixed_a));
+    memset(&mixed_b, 0, sizeof(mixed_b));
+    CHECK(start(first, prompt_a) == RQ_OK && start(second, prompt_b) == RQ_OK);
+    rq_status status_a = RQ_OK, status_b = RQ_OK;
+    while (status_a == RQ_OK || status_b == RQ_OK) {
+        if (status_a == RQ_OK) status_a = rq_session_prefill(first, 2, &processed);
+        if (status_b == RQ_OK) status_b = rq_session_prefill(second, 2, &processed);
+    }
+    int more_a = 1, more_b = 1;
+    while (more_a || more_b) {
+        more_a = more_a && step(first, &mixed_a);
+        /* a redundant prefill call must not make consumed logits current again */
+        if (more_a)
+            CHECK(rq_session_prefill(first, 1, &processed) == RQ_DONE && processed == 0);
+        more_b = more_b && step(second, &mixed_b);
+    }
+    CHECK(same(&mixed_a, &a) && same(&mixed_b, &b));
+
+    /* cancellation is sticky in both phases and a restart is clean */
+    CHECK(start(first, prompt_a) == RQ_OK);
+    CHECK(rq_session_prefill(first, 3, &processed) == RQ_OK && processed == 3);
+    CHECK(rq_session_get_progress(first, &progress) == RQ_OK);
+    CHECK(progress.prefilled_tokens == 3 && progress.prompt_tokens > 3);
+    CHECK(rq_session_next(first, &token, &text, &count) == RQ_INVALID_STATE);
+    CHECK(rq_session_cancel(first) == RQ_OK);
+    CHECK(rq_session_prefill(first, 1, &processed) == RQ_CANCELLED && processed == 0);
+    CHECK(rq_session_next(first, &token, &text, &count) == RQ_CANCELLED);
+    CHECK(start(first, prompt_a) == RQ_OK);
+    prefill(first, 1000);
+    CHECK(rq_session_next(first, &token, &text, &count) == RQ_OK);
+    CHECK(rq_session_cancel(first) == RQ_OK);
+    CHECK(rq_session_next(first, &token, &text, &count) == RQ_CANCELLED && token == -1);
+    CHECK(rq_session_prefill(first, 1, &processed) == RQ_CANCELLED);
+    run(first, prompt_a, 1000, &other);
+    CHECK(same(&other, &a));
+
+    /* token counts follow the template; the context limit covers prompt plus reply */
+    size_t raw = 0, chat = 0;
+    CHECK(rq_model_count_tokens(model, "he<eos>x", 8, NULL, 0, RQ_PROMPT_RAW, &raw) == RQ_OK);
+    CHECK(raw == 3);
+    CHECK(rq_model_count_tokens(model, "x", 1, "y", 1, RQ_PROMPT_CHAT, &chat) == RQ_OK);
+    CHECK(chat == strlen("S:y\nU:x\nA:"));
+    CHECK(rq_session_start(first, "xy", 2, NULL, 0, RQ_PROMPT_RAW, FIXTURE_SEQ - 2) == RQ_OK);
+    CHECK(rq_session_start(first, "xyz", 3, NULL, 0, RQ_PROMPT_RAW, FIXTURE_SEQ - 2) ==
+          RQ_CONTEXT_OVERFLOW);
+    CHECK(rq_session_prefill(first, 1, &processed) == RQ_INVALID_STATE);
+
+    CHECK(rq_session_destroy(first) == RQ_OK);
+    CHECK(rq_session_destroy(second) == RQ_OK);
+
+    /* a seed reproduces sampling across sessions and after reset */
+    int sampled[3][8];
+    for (int i = 0; i < 3; i++) {
+        if (i != 1)
+            CHECK(rq_session_create(model, 42, 1.5f, 0.9f, &first) == RQ_OK);
+        CHECK(start(first, prompt_a) == RQ_OK);
+        prefill(first, 1000);
+        CHECK(rq_session_logits(first, &logits, &count) == RQ_OK);
+        for (int n = 0; n < 8; n++) {
+            rq_status status = rq_session_next(first, &sampled[i][n], &text, &processed);
+            CHECK(status == RQ_OK || status == RQ_DONE);
+        }
+        CHECK(rq_session_logits(first, &logits, &count) == RQ_INVALID_STATE);
+        if (i != 0)
+            CHECK(rq_session_destroy(first) == RQ_OK);
+    }
+    CHECK(memcmp(sampled[0], sampled[1], sizeof(sampled[0])) == 0);
+    CHECK(memcmp(sampled[0], sampled[2], sizeof(sampled[0])) == 0);
+    CHECK(rq_model_close(model) == RQ_OK);
+
+    CHECK(rq_model_open(path, FIXTURE_SEQ / 2, 0, &model) == RQ_OK);
+    CHECK(rq_model_context_length(model) == FIXTURE_SEQ / 2);
+    CHECK(rq_model_close(model) == RQ_OK);
+    CHECK(rq_model_open(path, FIXTURE_SEQ + 1, 0, &model) == RQ_INVALID_ARGUMENT);
+    CHECK(model == NULL);
+    fixture_remove(path);
+}
+
+static void expect_open(rq_status expected) {
+    rq_model *model = (rq_model *)(uintptr_t)1;
+    CHECK(rq_model_open(path, 0, 0, &model) == expected);
+    CHECK(model == NULL);
+}
+
+/* Rewrites a file with `drop` bytes removed from its end. */
+static void truncate_file(const char *suffix, long drop) {
+    char name[512];
+    snprintf(name, sizeof(name), "%s%s", path, suffix);
+    FILE *f = fopen(name, "rb");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f) - drop;
+    rewind(f);
+    char *data = malloc((size_t)size);
+    int ok = data && fread(data, 1, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    f = ok ? fopen(name, "wb") : NULL;
+    ok = f && fwrite(data, 1, (size_t)size, f) == (size_t)size;
+    if (f)
+        fclose(f);
+    free(data);
+    CHECK(ok);
+}
+
+static void write_header_field(int index, int32_t value) {
+    FILE *f = fopen(path, "r+b");
+    CHECK(f != NULL);
+    if (!f)
+        return;
+    fseek(f, index * 4L, SEEK_SET);
+    fwrite(&value, sizeof(value), 1, f);
+    fclose(f);
+}
+
+static void test_malformed_files(void) {
+    char name[512];
+    expect_open(RQ_IO_ERROR);
+
+    /* index, value: magic, version, dim, group size, layer count, rope dim, full-layer mask */
+    static const int32_t bad_fields[][2] = {
+        {0, 0}, {1, 3}, {2, -1}, {2, 0x7ffffff0}, {11, 0}, {11, 7}, {4, 33}, {19, 0},
+        {22, 0x2}, {22, 0xE}, {22, 0x18}
+    };
+    for (size_t i = 0; i < sizeof(bad_fields) / sizeof(bad_fields[0]); i++) {
+        CHECK(fixture_write(path, 2));
+        write_header_field(bad_fields[i][0], bad_fields[i][1]);
+        expect_open(RQ_FORMAT_ERROR);
+    }
+    for (int version = 1; version <= 2; version++) {
+        CHECK(fixture_write(path, version));
+        truncate_file("", 1);
+        expect_open(RQ_FORMAT_ERROR);
+    }
+    CHECK(fixture_write(path, 2));
+    truncate_file(".tokenizer", 1);
+    expect_open(RQ_FORMAT_ERROR);
+    CHECK(fixture_write(path, 2));
+    /* ends exactly at a record boundary, but before the declared end token */
+    truncate_file(".tokenizer", (4 + 4 + 2) + (4 + 4 + 5) + (4 + 4 + 5));
+    expect_open(RQ_FORMAT_ERROR);
+    CHECK(fixture_write(path, 2));
+    snprintf(name, sizeof(name), "%s.template", path);
+    remove(name);
+    expect_open(RQ_IO_ERROR);
+    fixture_remove(path);
+}
+
+static void test_arguments(void) {
+    rq_model *model = (rq_model *)(uintptr_t)1;
+    rq_session *session = (rq_session *)(uintptr_t)1;
+    CHECK(rq_model_open(NULL, 0, 0, &model) == RQ_INVALID_ARGUMENT && model == NULL);
+    CHECK(rq_model_open("missing.bin", 0, 0, NULL) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_model_close(NULL) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_session_create(NULL, 1, 0.0f, 1.0f, &session) == RQ_INVALID_ARGUMENT);
+    CHECK(session == NULL);
 }
 
 int main(void) {
-    rq_model *model = (rq_model *)(uintptr_t)1;
-    if (!check(rq_model_open(NULL, 0, 0, &model) == RQ_INVALID_ARGUMENT,
-               "null checkpoint is rejected") ||
-        !check(model == NULL, "failed model open clears output") ||
-        !check(rq_model_open("missing-runq-checkpoint.bin", 0, 0, NULL) ==
-                   RQ_INVALID_ARGUMENT,
-               "null model output is rejected") ||
-        !check(rq_model_context_length(NULL) == 0, "null model context is safe") ||
-        !check(rq_model_close(NULL) == RQ_INVALID_ARGUMENT, "null model close is rejected"))
-        return 1;
-
-    rq_session *session = (rq_session *)(uintptr_t)1;
-    if (!check(rq_session_create(NULL, 1, 0.0f, 1.0f, &session) ==
-                   RQ_INVALID_ARGUMENT,
-               "null model session is rejected") ||
-        !check(session == NULL, "failed session create clears output"))
-        return 1;
-
-    char path[128];
-    snprintf(path, sizeof(path), "runq-truncated-%ld.tmp", (long)runq_getpid());
-    FILE *file = fopen(path, "wbx");
-    if (!file) {
-        fprintf(stderr, "could not create temporary checkpoint fixture\n");
+    snprintf(path, sizeof(path), "runq-fixture-%ld.bin", (long)runq_getpid());
+    test_arguments();
+    test_inference(1);
+    test_inference(2);
+    test_malformed_files();
+    fixture_remove(path);
+    if (failures) {
+        fprintf(stderr, "%d runq library checks failed\n", failures);
         return 1;
     }
-    const unsigned char short_header[] = {0x31, 0x63};
-    int fixture_ok = fwrite(short_header, 1, sizeof(short_header), file) == sizeof(short_header);
-    fixture_ok = fclose(file) == 0 && fixture_ok;
-    model = (rq_model *)(uintptr_t)1;
-    rq_status status = fixture_ok
-        ? rq_model_open(path, 0, 0, &model)
-        : RQ_IO_ERROR;
-    int removed = remove(path) == 0;
-    if (!check(fixture_ok, "temporary checkpoint was written") ||
-        !check(status == RQ_FORMAT_ERROR, "truncated checkpoint is rejected") ||
-        !check(model == NULL, "truncated checkpoint leaves no model") ||
-        !check(removed, "temporary checkpoint is removed"))
-        return 1;
-
-    file = fopen(path, "wb");
-    if (!file) {
-        fprintf(stderr, "could not create invalid-header checkpoint fixture\n");
-        return 1;
-    }
-    unsigned char invalid_header[256] = {0};
-    fixture_ok = fwrite(invalid_header, 1, sizeof(invalid_header), file) ==
-                 sizeof(invalid_header);
-    fixture_ok = fclose(file) == 0 && fixture_ok;
-    model = (rq_model *)(uintptr_t)1;
-    status = fixture_ok ? rq_model_open(path, 0, 0, &model) : RQ_IO_ERROR;
-    removed = remove(path) == 0;
-    if (!check(fixture_ok, "invalid checkpoint header was written") ||
-        !check(status == RQ_FORMAT_ERROR, "invalid checkpoint header is rejected") ||
-        !check(model == NULL, "invalid checkpoint header leaves no model") ||
-        !check(removed, "invalid-header checkpoint is removed"))
-        return 1;
-
     puts("runq library API tests passed");
     return 0;
 }
