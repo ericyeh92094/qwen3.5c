@@ -9,7 +9,16 @@ link="${LDFLAGS:-} -lm"
 context=${CONTEXT:-512}
 max_new=${MAX_NEW:-48}
 
-git show "$REFERENCE:runq.c" > "$work/reference.c"
+# The reference gets the two behaviour fixes made since, so that only refactoring is compared:
+# recalling from the decayed recurrent state, and not ending replies at token 0.
+git show "$REFERENCE:runq.c" | sed \
+    -e 's/memory += state\[i \* p->linear_value_head_dim + d\] \* k\[i\];/memory += state[i * p->linear_value_head_dim + d] * decay * k[i];/' \
+    -e 's/fread(&t->bos_token_id, sizeof(int), 1, file);/& if (t->bos_token_id == 0) t->bos_token_id = -1;/' \
+    > "$work/reference.c"
+if ! grep -q '\* decay \* k\[i\]' "$work/reference.c" || ! grep -q 'bos_token_id = -1' "$work/reference.c"; then
+    echo "could not apply the known fixes to $REFERENCE" >&2
+    exit 1
+fi
 $CC $flags "$work/reference.c" -o "$work/reference-cli" $link 2>/dev/null
 $CC $flags runq.c -o "$work/cli" $link
 $CC $flags -DREFERENCE_SOURCE="\"$work/reference.c\"" tests/dump_logits.c -o "$work/reference-dump" $link 2>/dev/null

@@ -78,6 +78,11 @@ run the kernel and API tests with `make test`; they use generated random-weight
 checkpoints. `make compare-reference` checks that the library and CLI reproduce the
 logits, sampled tokens and text of the engine before the library was added, bit for
 bit. To compare a real model, use `make compare-reference CHECKPOINT=/path/to/model.bin`.
+Two behaviour fixes made since are applied to the old engine first; see the script.
+
+`tests/compare_huggingface.py EXPORTED.bin HF_DIRECTORY` checks the engine against the
+official implementation with the original weights. For Qwen3.5-2B, 136 of 138 greedy
+choices match, with a mean KL divergence of 0.002, which is what Q8 quantization accounts for.
 
 On x86-64 CPUs supporting both AVX2 and FMA, `make intel` enables those
 instructions and OpenMP. It is not safe to run on CPUs lacking either feature.

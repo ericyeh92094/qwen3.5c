@@ -311,6 +311,39 @@ static void test_malformed_files(void) {
     fixture_remove(path);
 }
 
+/* A header that names an ordinary character as BOS, as older exports do for models without
+ * one, must not end replies there. */
+static void test_missing_bos(void) {
+    static Trace expected, actual;
+    char name[512];
+    for (int pass = 0; pass < 2; pass++) {
+        rq_model *model = NULL;
+        rq_session *session = NULL;
+        CHECK(fixture_write(path, 2));
+        if (pass == 1) {
+            uint32_t bos = 256;
+            for (int i = 1; i < expected.count && bos == 256; i++)
+                if (expected.tokens[i] < 256)
+                    bos = (uint32_t)expected.tokens[i];
+            snprintf(name, sizeof(name), "%s.tokenizer", path);
+            FILE *f = fopen(name, "r+b");
+            CHECK(f != NULL && bos < 256);
+            if (!f)
+                return;
+            fseek(f, 4, SEEK_SET);
+            fwrite(&bos, sizeof(bos), 1, f);
+            fclose(f);
+        }
+        CHECK(rq_model_open(path, 0, 0, &model) == RQ_OK);
+        CHECK(rq_session_create(model, 1, 0.0f, 1.0f, &session) == RQ_OK);
+        run(session, prompt_a, 1000, pass == 0 ? &expected : &actual);
+        rq_session_destroy(session);
+        rq_model_close(model);
+    }
+    CHECK(expected.count > 3 && same(&actual, &expected));
+    fixture_remove(path);
+}
+
 static void test_arguments(void) {
     rq_model *model = (rq_model *)(uintptr_t)1;
     rq_session *session = (rq_session *)(uintptr_t)1;
@@ -326,6 +359,7 @@ int main(void) {
     test_arguments();
     test_inference(1);
     test_inference(2);
+    test_missing_bos();
     test_malformed_files();
     fixture_remove(path);
     if (failures) {

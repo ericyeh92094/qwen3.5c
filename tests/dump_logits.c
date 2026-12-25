@@ -20,6 +20,20 @@ int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--fixture") == 0)
         return fixture_write(argv[2], atoi(argv[3])) ? 0 : 1;
 #endif
+#ifdef REFERENCE_SOURCE
+    /* token ids of standard input, for comparison with another tokenizer */
+    if (argc == 4 && strcmp(argv[1], "--encode") == 0) {
+        static char text[1 << 20];
+        static int ids[(1 << 20) + 3];
+        Tokenizer tokenizer;
+        int count = 0;
+        text[fread(text, 1, sizeof(text) - 1, stdin)] = '\0';
+        build_tokenizer(&tokenizer, argv[2], atoi(argv[3]), 0);
+        if (!encode(&tokenizer, text, ids, (int)strlen(text) + 3, &count))
+            return 1;
+        return fwrite(ids, sizeof(int), (size_t)count, stdout) != (size_t)count;
+    }
+#endif
     if (argc != 6) {
         fprintf(stderr, "usage: %s CHECKPOINT CONTEXT PROMPT MAX_NEW OUTPUT\n", argv[0]);
         return 2;

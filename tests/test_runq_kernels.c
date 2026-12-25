@@ -126,8 +126,42 @@ static void test_token_merging(void) {
     }
 }
 
+// Follows the definition step by step: decay, recall, write the difference, read out.
+static void test_gated_delta(void) {
+    enum { KEY = 3, VALUE = 2, STEPS = 4 };
+    float state[KEY * VALUE] = {0}, expected_state[KEY * VALUE] = {0};
+    for (int step = 0; step < STEPS; step++) {
+        float query[KEY], key[KEY], value[VALUE], expected[VALUE];
+        const float decay = 0.25f + 0.125f * step, beta = 0.75f;
+        for (int i = 0; i < KEY; i++) {
+            query[i] = 0.5f - 0.25f * ((step + i) % 4);
+            key[i] = 0.25f * ((step * 2 + i) % 5) - 0.5f;
+        }
+        for (int d = 0; d < VALUE; d++)
+            value[d] = 1.0f + step - 1.5f * d;
+        for (int c = 0; c < KEY * VALUE; c++)
+            expected_state[c] *= decay;
+        for (int d = 0; d < VALUE; d++) {
+            float recalled = 0.0f;
+            for (int i = 0; i < KEY; i++)
+                recalled += expected_state[i * VALUE + d] * key[i];
+            for (int i = 0; i < KEY; i++)
+                expected_state[i * VALUE + d] += key[i] * beta * (value[d] - recalled);
+            expected[d] = 0.0f;
+            for (int i = 0; i < KEY; i++)
+                expected[d] += expected_state[i * VALUE + d] * query[i] / sqrtf(KEY);
+        }
+        gated_delta_step(state, query, key, value, decay, beta, KEY, VALUE);
+        for (int d = 0; d < VALUE; d++)
+            check_close("gated delta output", value[d], expected[d]);
+        for (int c = 0; c < KEY * VALUE; c++)
+            check_close("gated delta state", state[c], expected_state[c]);
+    }
+}
+
 int main(void) {
     test_token_merging();
+    test_gated_delta();
     test_quantized_matmul();
     test_float_kernels();
     puts("CPU kernel and tokenizer tests passed");

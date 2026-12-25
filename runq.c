@@ -962,6 +962,28 @@ static void l2_normalize(float *x, int size) {
         x[i] *= scale;
 }
 
+// Advances one head's (key_dim, value_dim) state by a token and replaces `value` with the
+// head's output. The state decays first; what it recalls for `key` comes from the decayed
+// state, and only the difference to `value` is written back.
+static void gated_delta_step(
+    float *state, const float *query, const float *key, float *value,
+    float decay, float beta, int key_dim, int value_dim
+) {
+    for (int d = 0; d < value_dim; d++) {
+        float memory = 0.0f;
+        for (int i = 0; i < key_dim; i++)
+            memory += state[i * value_dim + d] * decay * key[i];
+        float delta = (value[d] - memory) * beta;
+        float output = 0.0f;
+        for (int i = 0; i < key_dim; i++) {
+            float *cell = state + i * value_dim + d;
+            *cell = *cell * decay + key[i] * delta;
+            output += *cell * query[i] / sqrtf((float)key_dim);
+        }
+        value[d] = output;
+    }
+}
+
 static float *forward_cpu(Transformer *transformer, int token, int pos, int compute_logits) {
     Config *p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
@@ -1063,19 +1085,8 @@ static float *forward_cpu(Transformer *transformer, int token, int pos, int comp
                     * softplusf(s->linear_a[h] + w->linear_dt_bias[li * p->linear_n_value_heads + h]);
                 float decay = expf(decay_input);
                 float beta = sigmoidf_fast(s->linear_b[h]);
-                for (int d = 0; d < p->linear_value_head_dim; d++) {
-                    float memory = 0.0f;
-                    for (int i = 0; i < p->linear_key_head_dim; i++)
-                        memory += state[i * p->linear_value_head_dim + d] * k[i];
-                    float delta = (v[d] - memory) * beta;
-                    float output = 0.0f;
-                    for (int i = 0; i < p->linear_key_head_dim; i++) {
-                        float *cell = state + i * p->linear_value_head_dim + d;
-                        *cell = *cell * decay + k[i] * delta;
-                        output += *cell * q[i] / sqrtf((float)p->linear_key_head_dim);
-                    }
-                    v[d] = output;
-                }
+                gated_delta_step(state, q, k, v, decay, beta,
+                                 p->linear_key_head_dim, p->linear_value_head_dim);
 
                 float mean_square = 0.0f;
                 for (int d = 0; d < p->linear_value_head_dim; d++)
@@ -1403,6 +1414,9 @@ typedef struct {
     uint64_t heap_bytes;
 } Tokenizer;
 
+// marks a missing BOS token; no vocabulary is this large
+#define NO_TOKEN UINT32_MAX
+
 static uint32_t token_hash(const char *str) {
     uint32_t hash = 2166136261u;
     for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
@@ -1503,7 +1517,7 @@ static rq_status build_tokenizer(
         fread(&eos_token_id, sizeof(eos_token_id), 1, file) != 1 ||
         max_token_length == 0 ||
         max_token_length > (uint64_t)tokenizer_size - 12 ||
-        bos_token_id >= (uint32_t)vocab_size || eos_token_id >= (uint32_t)vocab_size) {
+        eos_token_id >= (uint32_t)vocab_size) {
         fclose(file);
         free_tokenizer(t);
         return RQ_FORMAT_ERROR;
@@ -1531,8 +1545,13 @@ static rq_status build_tokenizer(
         if (token_length > t->max_token_length)
             t->max_token_length = token_length;
     }
-    if (bos_token_id >= (uint32_t)token_count || eos_token_id >= (uint32_t)token_count)
+    if ((bos_token_id != NO_TOKEN && bos_token_id >= (uint32_t)token_count) ||
+        eos_token_id >= (uint32_t)token_count)
         goto tokenizer_format_error;
+    // Older exports wrote 0 for models without a BOS token, which is "!" in Qwen3.5 and
+    // ended replies at that character. Control tokens are never a single byte.
+    if (bos_token_id != NO_TOKEN && strlen(t->vocab[bos_token_id]) <= 1)
+        t->bos_token_id = NO_TOKEN;
     // model vocabularies are padded past the last tokenizer entry
     for (int i = token_count; i < vocab_size; i++) {
         t->merge_scores[i] = 0.0f;
