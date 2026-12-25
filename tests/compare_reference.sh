@@ -22,13 +22,16 @@ compare() {
     "$work/library-dump" "$checkpoint" "$ctx" "$prompt" "$new" "$work/b"
     cmp "$work/a" "$work/b"
     for options in "-m generate -t 0" "-m generate -t 0.8 -p 0.9 -s 7" "-m chat -t 0"; do
-        "$work/reference-cli" "$checkpoint" -c "$ctx" $options -i "$prompt" 2>/dev/null | head -c 4096 > "$work/a"
-        "$work/cli" "$checkpoint" -c "$ctx" $options -i "$prompt" 2>/dev/null | head -c 4096 > "$work/b"
-        # output is capped because chat mode restarts forever if the model never ends its turn;
-        # timing statistics are the only expected difference
-        LC_ALL=C sed 's/\[inference\].*//' "$work/a" > "$work/a.text"
-        LC_ALL=C sed 's/\[inference\].*//' "$work/b" > "$work/b.text"
-        cmp "$work/a.text" "$work/b.text"
+        for cli in reference-cli cli; do
+            # chat reads its prompt from stdin so that it ends at EOF: with -i it restarts
+            # forever if the model fills the context without ending its turn
+            case $options in
+                *chat*) printf '%s\n' "$prompt" | "$work/$cli" "$checkpoint" -c "$ctx" $options ;;
+                *) "$work/$cli" "$checkpoint" -c "$ctx" $options -i "$prompt" ;;
+            esac 2>/dev/null | LC_ALL=C sed 's/\[inference\].*//' > "$work/$cli.text"
+        done
+        test -s "$work/cli.text"
+        cmp "$work/reference-cli.text" "$work/cli.text"
     done
     echo "identical logits and CLI output: $(basename "$checkpoint"), prompt: $prompt"
 }
