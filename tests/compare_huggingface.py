@@ -3,8 +3,9 @@
 Usage: python tests/compare_huggingface.py EXPORTED.bin HF_DIRECTORY
 Needs torch and a transformers release that supports the model; about 9 GB of memory for a
 2B model. The engine generates greedily from Q8 weights and the reference scores the same
-tokens in float32, so logits differ by the quantization error. Exits 1 if fewer than 95% of
-the engine's choices are also the reference's first choice or the prompts tokenize differently.
+tokens in float32, so logits differ by the quantization error. Conversations are compared
+with the official chat template, token by token. Exits 1 if fewer than 95% of the engine's
+choices are also the reference's first choice or any prompt tokenizes differently.
 """
 import os
 import subprocess
@@ -24,6 +25,14 @@ PROMPTS = [
     'Write a Python function that returns the n-th Fibonacci number.',
     'Return only JSON with the keys "name" and "age" for a 30 year old person called Ann.',
     '把下面的句子翻成英文：「明天下午三點在會議室開會，請準時出席。」',
+]
+CALL = '{"type":"tool_call","name":"clock.now","arguments":{}}'
+CONVERSATIONS = [
+    [('user', 'Hi'), ('assistant', 'Hello!'), ('user', '現在幾點？')],
+    [('system', 'Be brief.'), ('user', 'Hi'), ('assistant', 'Hello!'), ('user', 'Bye')],
+    [('system', 'Use tools.'), ('user', '幾點了？'), ('assistant', CALL), ('tool', '{"ok":true}')],
+    [('system', 'Use tools.'), ('user', 'Hi'), ('assistant', 'Hello!'), ('user', 'Time?'),
+     ('assistant', CALL), ('tool', '{"ok":false}'), ('assistant', CALL), ('tool', '{"ok":true}')],
 ]
 
 tokenizer = AutoTokenizer.from_pretrained(directory)
@@ -62,6 +71,20 @@ with tempfile.TemporaryDirectory() as work:
               f'max |logit difference| {float((reference - engine).abs().max()):.2f}, '
               f'prompt tokens {"identical" if same else "DIFFERENT"}: {prompt[:40]!r}')
 
+    subprocess.run(['cc', *flags, '-w', '-DRUNQ_LIBRARY', 'tests/dump_chat.c',
+                    '-o', f'{work}/chat', '-lm'], cwd=root, check=True)
+    for conversation in CONVERSATIONS:
+        expected = tokenizer.encode(tokenizer.apply_chat_template(
+            [{'role': role, 'content': content} for role, content in conversation],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False),
+            add_special_tokens=False)
+        encoded = subprocess.run([f'{work}/chat', checkpoint, *sum(conversation, ())],
+                                 stdout=subprocess.PIPE, check=True).stdout
+        same = np.frombuffer(encoded, np.int32).tolist() == expected
+        same_tokens += same
+        print(f'conversation {"-".join(role for role, _ in conversation)}: '
+              f'{len(expected)} tokens {"identical" if same else "DIFFERENT"}')
+
 print(f'total: {matches}/{total} first choices agree, mean KL {kl_sum / total:.4f}, '
-      f'{same_tokens}/{len(PROMPTS)} prompts tokenized identically')
-sys.exit(0 if matches >= 0.95 * total and same_tokens == len(PROMPTS) else 1)
+      f'{same_tokens}/{len(PROMPTS) + len(CONVERSATIONS)} prompts tokenized identically')
+sys.exit(0 if matches >= 0.95 * total and same_tokens == len(PROMPTS) + len(CONVERSATIONS) else 1)

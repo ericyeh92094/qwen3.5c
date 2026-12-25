@@ -16,7 +16,7 @@ enum {
     FIXTURE_HEAD_DIM = 32, /* heads * head_dim != dim, as in released Qwen3/Qwen3.5 models */
     FIXTURE_VOCAB = 300,
     FIXTURE_TOKENS = 261,  /* fewer than FIXTURE_VOCAB: exported vocabularies are padded */
-    FIXTURE_SEQ = 64,
+    FIXTURE_SEQ = 128,
     FIXTURE_GROUP = 16,
     FIXTURE_EOS = 257,
     FIXTURE_BOS = 258,

@@ -68,9 +68,18 @@ token text is borrowed from the model and remains valid until it is closed.
 `rq_model_get_info` reports the mapped checkpoint size and the memory each session
 reserves, and `rq_model_count_tokens` measures a rendered prompt before it is started.
 
-`rq_session_start_chat` renders a multi-turn conversation and treats message content as
-plain text, so control tokens inside untrusted input have no effect. It resets the
-session and processes the whole conversation again; there is no prefix cache.
+`rq_session_start_chat` renders a multi-turn conversation, including tool results, the way
+the official Qwen3.5 template does. It treats message content as plain text, so control
+tokens inside untrusted input have no effect.
+
+A session keeps its evaluated tokens and reuses them when the next prompt starts the same
+way, with exactly the same results as a new session. This makes follow-up turns, tool loops
+and repeated system messages cheap; `rq_session_get_progress` reports `reused_tokens`. Call
+`rq_session_reset` to erase the previous conversation from memory.
+
+`rq_session_prefill` evaluates up to 8 tokens together. On four Cortex-A76 cores (RK3588S)
+Qwen3.5-2B reads a prompt at 32 tokens/s in groups of 4, compared with 13 one by one. Groups
+of 8 are no faster there and take longer to cancel.
 
 The checkpoint must be in this engine's exported format and have the tokenizer
 and prompt-template sidecars required by the selected tokenizer mode. Build and
@@ -81,7 +90,7 @@ bit. To compare a real model, use `make compare-reference CHECKPOINT=/path/to/mo
 Two behaviour fixes made since are applied to the old engine first; see the script.
 
 `tests/compare_huggingface.py EXPORTED.bin HF_DIRECTORY` checks the engine against the
-official implementation with the original weights. For Qwen3.5-2B, 136 of 138 greedy
+official implementation with the original weights and chat template. For Qwen3.5-2B, 136 of 138 greedy
 choices match, with a mean KL divergence of 0.002, which is what Q8 quantization accounts for.
 
 On x86-64 CPUs supporting both AVX2 and FMA, `make intel` enables those

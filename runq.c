@@ -201,8 +201,6 @@ typedef struct {
     QuantizedTensor hq; // quantized hb (hidden_dim,)
     float *q; // query (dim,)
     float *k_full; // output of K projection (kv_dim,)
-    float *k; // key (dim,)
-    float *v; // value (dim,)
     float *att; // buffer for scores/attention values (n_heads, seq_len)
     float *logits; // output logits
     // kv cache
@@ -273,6 +271,9 @@ static int max_int(int a, int b) {
     return a > b ? a : b;
 }
 
+// tokens that forward_cpu() can process together
+#define MAX_BATCH 8
+
 // Allocates the per-session buffers, or only adds up their size when `s` is NULL.
 static uint64_t layout_run_state(RunState *s, const Config *p) {
     uint64_t total = 0;
@@ -290,16 +291,16 @@ static uint64_t layout_run_state(RunState *s, const Config *p) {
     int x_dim = max_int(p->dim, all_heads_dim);
     int h_dim = p->version == 2 ? max_int(p->hidden_dim, linear_value_dim) : p->hidden_dim;
 
-    STATE_BUFFER(x, p->dim);
-    STATE_BUFFER(xb, x_dim);
-    STATE_BUFFER(hb, p->hidden_dim);
-    STATE_BUFFER(hb2, p->hidden_dim);
-    STATE_BUFFER(xq.q, x_dim);
-    STATE_BUFFER(xq.s, x_dim / p->group_size);
-    STATE_BUFFER(hq.q, h_dim);
-    STATE_BUFFER(hq.s, h_dim / p->group_size);
-    STATE_BUFFER(q, p->version == 2 ? all_heads_dim * 2 : all_heads_dim);
-    STATE_BUFFER(k_full, kv_dim);
+    STATE_BUFFER(x, (uint64_t)MAX_BATCH * (p->dim));
+    STATE_BUFFER(xb, (uint64_t)MAX_BATCH * (x_dim));
+    STATE_BUFFER(hb, (uint64_t)MAX_BATCH * (p->hidden_dim));
+    STATE_BUFFER(hb2, (uint64_t)MAX_BATCH * (p->hidden_dim));
+    STATE_BUFFER(xq.q, (uint64_t)MAX_BATCH * (x_dim));
+    STATE_BUFFER(xq.s, (uint64_t)MAX_BATCH * (x_dim / p->group_size));
+    STATE_BUFFER(hq.q, (uint64_t)MAX_BATCH * (h_dim));
+    STATE_BUFFER(hq.s, (uint64_t)MAX_BATCH * (h_dim / p->group_size));
+    STATE_BUFFER(q, (uint64_t)MAX_BATCH * (p->version == 2 ? all_heads_dim * 2 : all_heads_dim));
+    STATE_BUFFER(k_full, (uint64_t)MAX_BATCH * (kv_dim));
     STATE_BUFFER(att, (uint64_t)p->n_heads * p->seq_len);
     STATE_BUFFER(logits, p->vocab_size);
     int cache_layers = p->version == 2 ? p->n_full_layers : p->n_layers;
@@ -309,11 +310,11 @@ static uint64_t layout_run_state(RunState *s, const Config *p) {
     STATE_BUFFER(rope_cos, (uint64_t)p->seq_len * rotary_half);
     STATE_BUFFER(rope_sin, (uint64_t)p->seq_len * rotary_half);
     if (p->version == 2) {
-        STATE_BUFFER(q_gate, all_heads_dim);
-        STATE_BUFFER(linear_qkv, linear_conv_dim);
-        STATE_BUFFER(linear_z, linear_value_dim);
-        STATE_BUFFER(linear_b, linear_heads);
-        STATE_BUFFER(linear_a, linear_heads);
+        STATE_BUFFER(q_gate, (uint64_t)MAX_BATCH * (all_heads_dim));
+        STATE_BUFFER(linear_qkv, (uint64_t)MAX_BATCH * (linear_conv_dim));
+        STATE_BUFFER(linear_z, (uint64_t)MAX_BATCH * (linear_value_dim));
+        STATE_BUFFER(linear_b, (uint64_t)MAX_BATCH * (linear_heads));
+        STATE_BUFFER(linear_a, (uint64_t)MAX_BATCH * (linear_heads));
         STATE_BUFFER(linear_conv_state,
             p->n_linear_layers * (uint64_t)linear_conv_dim * (p->linear_conv_kernel_dim - 1));
         STATE_BUFFER(linear_recurrent_state,
@@ -903,6 +904,43 @@ static inline float matmul_row(
     return val;
 }
 
+// One row times several inputs. The results equal matmul_row() exactly, but the weights are
+// loaded once for up to four inputs.
+static inline void matmul_row_inputs(
+    QuantizedTensor *x, int count, QuantizedTensor *w, int n, int row, int group_size, float *out
+) {
+    int t = 0;
+    #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    if (group_size % 16 == 0) {
+        size_t in = (size_t)row * n;
+        for (; t + 4 <= count; t += 4) {
+            float values[4] = {0};
+            for (int j = 0; j <= n - group_size; j += group_size) {
+                int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+                const int8_t *weights = w->q + in + j;
+                for (int k = 0; k < group_size; k += 16) {
+                    int8x16_t w8 = vld1q_s8(weights + k);
+                    s0 = vdotq_s32(s0, vld1q_s8(x[t].q + j + k), w8);
+                    s1 = vdotq_s32(s1, vld1q_s8(x[t + 1].q + j + k), w8);
+                    s2 = vdotq_s32(s2, vld1q_s8(x[t + 2].q + j + k), w8);
+                    s3 = vdotq_s32(s3, vld1q_s8(x[t + 3].q + j + k), w8);
+                }
+                float scale = w->s[(in + j) / group_size];
+                int group = j / group_size;
+                values[0] += ((float) vaddvq_s32(s0)) * scale * x[t].s[group];
+                values[1] += ((float) vaddvq_s32(s1)) * scale * x[t + 1].s[group];
+                values[2] += ((float) vaddvq_s32(s2)) * scale * x[t + 2].s[group];
+                values[3] += ((float) vaddvq_s32(s3)) * scale * x[t + 3].s[group];
+            }
+            for (int i = 0; i < 4; i++)
+                out[t + i] = values[i];
+        }
+    }
+    #endif
+    for (; t < count; t++)
+        out[t] = matmul_row(&x[t], w, n, row, group_size);
+}
+
 static inline float dot_f32(const float *a, const float *b, int n) {
     #if defined(__AVX2__) || defined(_M_AVX2)
     int i = 0;
@@ -965,32 +1003,34 @@ static inline void weighted_sum_f32(float *out, const float *v, float weight, in
         out[i] += weight * v[i];
 }
 
-static void matmul(float *xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d, int group_size) {
-    int i;
-    #pragma omp parallel for if(d >= 256) schedule(static)
-    for (i = 0; i < d; i++) {
-        xout[i] = matmul_row(x, w, n, i, group_size);
-    }
-}
-
+// Multiplies `count` inputs with several matrices of the same width. outputs[m][t] receives
+// matrix m times input t.
 static void matmul_batch(
-    QuantizedTensor *x, int n, int count,
-    float **outputs, QuantizedTensor **weights, const int *dimensions, int group_size
+    QuantizedTensor *x, int count, int n, int matrices,
+    float ***outputs, QuantizedTensor **weights, const int *dimensions, int group_size
 ) {
     int rows = 0;
-    for (int projection = 0; projection < count; projection++)
-        if (dimensions[projection] > rows)
-            rows = dimensions[projection];
+    for (int m = 0; m < matrices; m++)
+        rows = max_int(rows, dimensions[m]);
 
     int row;
     #pragma omp parallel for if(rows >= 256) schedule(static)
     for (row = 0; row < rows; row++) {
-        for (int projection = 0; projection < count; projection++) {
-            if (row < dimensions[projection])
-                outputs[projection][row] = matmul_row(
-                    x, weights[projection], n, row, group_size);
+        for (int m = 0; m < matrices; m++) {
+            if (row >= dimensions[m])
+                continue;
+            float values[MAX_BATCH];
+            matmul_row_inputs(x, count, weights[m], n, row, group_size, values);
+            for (int t = 0; t < count; t++)
+                outputs[m][t][row] = values[t];
         }
     }
+}
+
+static void matmul(
+    float **xout, QuantizedTensor *x, int count, QuantizedTensor *w, int n, int d, int group_size
+) {
+    matmul_batch(x, count, n, 1, &xout, &w, &d, group_size);
 }
 
 static inline float sigmoidf_fast(float x) {
@@ -1055,7 +1095,13 @@ static void gated_delta_step(
     }
 }
 
-static float *forward_cpu(Transformer *transformer, int token, int pos, int compute_logits) {
+// Runs `count` consecutive tokens (at most MAX_BATCH) starting at position `pos`, layer by
+// layer. Weights are then read from memory once for all of them, which is what limits the
+// speed of a single token. Recurrent state and cache are still updated in token order, and
+// the results do not depend on how a sequence is divided. Logits are for the last token.
+static float *forward_cpu(
+    Transformer *transformer, const int *tokens, int count, int pos, int compute_logits
+) {
     Config *p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
@@ -1064,212 +1110,237 @@ static float *forward_cpu(Transformer *transformer, int token, int pos, int comp
     int all_heads_dim = p->n_heads * p->head_dim;
     int full_layer = 0;
     int linear_layer = 0;
-    float norm_eps = p->version == 2 ? 1e-6f : 1e-6f;
+    float norm_eps = 1e-6f;
+    int group_size = p->group_size;
+
+    // per-token slices of the scratch buffers
+    int value_dim = p->linear_n_value_heads * p->linear_value_head_dim;
+    int key_dim = p->linear_n_key_heads * p->linear_key_head_dim;
+    int conv_dim = 2 * key_dim + value_dim;
+    int x_dim = max_int(p->dim, all_heads_dim);
+    int h_dim = p->version == 2 ? max_int(p->hidden_dim, value_dim) : p->hidden_dim;
+    int q_dim = p->version == 2 ? all_heads_dim * 2 : all_heads_dim;
+    float *x[MAX_BATCH], *xb[MAX_BATCH], *hb[MAX_BATCH], *hb2[MAX_BATCH];
+    float *q[MAX_BATCH], *k_full[MAX_BATCH], *v_out[MAX_BATCH], *q_gate[MAX_BATCH];
+    float *qkv[MAX_BATCH], *z[MAX_BATCH], *b[MAX_BATCH], *a[MAX_BATCH];
+    QuantizedTensor xq[MAX_BATCH], hq[MAX_BATCH];
+    for (int t = 0; t < count; t++) {
+        x[t] = s->x + (size_t)t * p->dim;
+        xb[t] = s->xb + (size_t)t * x_dim;
+        hb[t] = s->hb + (size_t)t * p->hidden_dim;
+        hb2[t] = s->hb2 + (size_t)t * p->hidden_dim;
+        q[t] = s->q + (size_t)t * q_dim;
+        k_full[t] = s->k_full + (size_t)t * kv_dim;
+        xq[t] = (QuantizedTensor) {s->xq.q + (size_t)t * x_dim, s->xq.s + (size_t)t * (x_dim / group_size)};
+        hq[t] = (QuantizedTensor) {s->hq.q + (size_t)t * h_dim, s->hq.s + (size_t)t * (h_dim / group_size)};
+        if (p->version == 2) {
+            q_gate[t] = s->q_gate + (size_t)t * all_heads_dim;
+            qkv[t] = s->linear_qkv + (size_t)t * conv_dim;
+            z[t] = s->linear_z + (size_t)t * value_dim;
+            b[t] = s->linear_b + (size_t)t * p->linear_n_value_heads;
+            a[t] = s->linear_a + (size_t)t * p->linear_n_value_heads;
+        }
+    }
 
     if (p->version == 2 && pos == 0) {
-        int conv_dim = 2 * p->linear_n_key_heads * p->linear_key_head_dim
-            + p->linear_n_value_heads * p->linear_value_head_dim;
         memset(s->linear_conv_state, 0, p->n_linear_layers * (size_t)conv_dim
             * (p->linear_conv_kernel_dim - 1) * sizeof(float));
         memset(s->linear_recurrent_state, 0,
-            p->n_linear_layers * (size_t)p->linear_n_value_heads
-            * p->linear_key_head_dim * p->linear_value_head_dim * sizeof(float));
+            p->n_linear_layers * (size_t)value_dim * p->linear_key_head_dim * sizeof(float));
     }
 
-    for (int i = 0; i < p->dim; i++) {
-        int embedding_offset = token * p->dim + i;
-        s->x[i] = w->q_tokens->q[embedding_offset] * w->q_tokens->s[embedding_offset / p->group_size];
+    for (int t = 0; t < count; t++) {
+        for (int i = 0; i < p->dim; i++) {
+            int embedding_offset = tokens[t] * p->dim + i;
+            x[t][i] = w->q_tokens->q[embedding_offset] * w->q_tokens->s[embedding_offset / group_size];
+        }
     }
 
     // forward all the layers
     for (int l = 0; l < p->n_layers; l++) {
-        // save key,value at this time step (pos) to our kv cache
-        uint64_t loff = (p->version == 2 ? full_layer : l)
-            * (uint64_t)p->seq_len * kv_dim;
-
-        s->k = s->key_cache + loff + pos * kv_dim;
-        s->v = s->value_cache + loff + pos * kv_dim;
-
         // attention rmsnorm
-        rmsnorm(s->xb, s->x, w->rms_att_weight + l * p->dim, p->dim,
-                norm_eps, p->version == 2);
-        quantize(&s->xq, s->xb, p->dim, p->group_size);
+        for (int t = 0; t < count; t++) {
+            rmsnorm(xb[t], x[t], w->rms_att_weight + l * p->dim, p->dim, norm_eps, p->version == 2);
+            quantize(&xq[t], xb[t], p->dim, group_size);
+        }
 
         if (p->version == 2 && !(p->full_attention_mask & (1u << l))) {
             int li = linear_layer++;
-            int conv_dim = 2 * p->linear_n_key_heads * p->linear_key_head_dim
-                + p->linear_n_value_heads * p->linear_value_head_dim;
-            int key_dim = p->linear_n_key_heads * p->linear_key_head_dim;
-            int value_dim = p->linear_n_value_heads * p->linear_value_head_dim;
-
-            float *linear_outputs[] = {
-                s->linear_qkv, s->linear_z, s->linear_b, s->linear_a
-            };
+            float **linear_outputs[] = { qkv, z, b, a };
             QuantizedTensor *linear_weights[] = {
-                w->linear_qkv + li, w->linear_z + li,
-                w->linear_b + li, w->linear_a + li
+                w->linear_qkv + li, w->linear_z + li, w->linear_b + li, w->linear_a + li
             };
             int linear_dimensions[] = {
-                conv_dim, value_dim,
-                p->linear_n_value_heads, p->linear_n_value_heads
+                conv_dim, value_dim, p->linear_n_value_heads, p->linear_n_value_heads
             };
-            matmul_batch(&s->xq, p->dim, 4,
-                         linear_outputs, linear_weights, linear_dimensions, p->group_size);
+            matmul_batch(xq, count, p->dim, 4,
+                         linear_outputs, linear_weights, linear_dimensions, group_size);
 
             int kernel = p->linear_conv_kernel_dim;
             uint64_t conv_base = li * (uint64_t)conv_dim * (kernel - 1);
+            QuantizedTensor *conv = w->linear_conv + li;
             for (int c = 0; c < conv_dim; c++) {
-                float *state = s->linear_conv_state + conv_base + c * (kernel - 1);
-                QuantizedTensor *conv = w->linear_conv + li;
+                float *state = s->linear_conv_state + conv_base + (size_t)c * (kernel - 1);
                 int weight_offset = c * kernel;
-                float value = 0.0f;
-                for (int d = 0; d < kernel - 1; d++)
-                    value += state[d] * conv->q[weight_offset + d]
-                        * conv->s[(weight_offset + d) / p->group_size];
-                value += s->linear_qkv[c] * conv->q[weight_offset + kernel - 1]
-                    * conv->s[(weight_offset + kernel - 1) / p->group_size];
-                memmove(state, state + 1, (kernel - 2) * sizeof(float));
-                state[kernel - 2] = s->linear_qkv[c];
-                s->linear_qkv[c] = silu(value);
+                for (int t = 0; t < count; t++) {
+                    float value = 0.0f;
+                    for (int d = 0; d < kernel - 1; d++)
+                        value += state[d] * conv->q[weight_offset + d]
+                            * conv->s[(weight_offset + d) / group_size];
+                    value += qkv[t][c] * conv->q[weight_offset + kernel - 1]
+                        * conv->s[(weight_offset + kernel - 1) / group_size];
+                    memmove(state, state + 1, (kernel - 2) * sizeof(float));
+                    state[kernel - 2] = qkv[t][c];
+                    qkv[t][c] = silu(value);
+                }
             }
 
-            float *query = s->linear_qkv;
-            float *key = query + key_dim;
-            float *value = key + key_dim;
-            for (int h = 0; h < p->linear_n_key_heads; h++)
-                l2_normalize(query + h * p->linear_key_head_dim, p->linear_key_head_dim);
-            for (int h = 0; h < p->linear_n_key_heads; h++)
-                l2_normalize(key + h * p->linear_key_head_dim, p->linear_key_head_dim);
+            for (int t = 0; t < count; t++)
+                for (int h = 0; h < 2 * p->linear_n_key_heads; h++)
+                    l2_normalize(qkv[t] + h * p->linear_key_head_dim, p->linear_key_head_dim);
 
-            uint64_t state_base = li * (uint64_t)p->linear_n_value_heads
-                * p->linear_key_head_dim * p->linear_value_head_dim;
+            uint64_t state_base = li * (uint64_t)value_dim * p->linear_key_head_dim;
             int value_per_key = p->linear_n_value_heads / p->linear_n_key_heads;
             int h;
             #pragma omp parallel for schedule(static)
             for (h = 0; h < p->linear_n_value_heads; h++) {
-                float *q = query + (h / value_per_key) * p->linear_key_head_dim;
-                float *k = key + (h / value_per_key) * p->linear_key_head_dim;
-                float *v = value + h * p->linear_value_head_dim;
                 float *state = s->linear_recurrent_state + state_base
                     + h * (uint64_t)p->linear_key_head_dim * p->linear_value_head_dim;
-                float decay_input = -expf(w->linear_A_log[li * p->linear_n_value_heads + h])
-                    * softplusf(s->linear_a[h] + w->linear_dt_bias[li * p->linear_n_value_heads + h]);
-                float decay = expf(decay_input);
-                float beta = sigmoidf_fast(s->linear_b[h]);
-                gated_delta_step(state, q, k, v, decay, beta,
-                                 p->linear_key_head_dim, p->linear_value_head_dim);
+                for (int t = 0; t < count; t++) {
+                    float *query = qkv[t] + (h / value_per_key) * p->linear_key_head_dim;
+                    float *key = query + key_dim;
+                    float *value = qkv[t] + 2 * key_dim + h * p->linear_value_head_dim;
+                    float decay_input = -expf(w->linear_A_log[li * p->linear_n_value_heads + h])
+                        * softplusf(a[t][h] + w->linear_dt_bias[li * p->linear_n_value_heads + h]);
+                    float decay = expf(decay_input);
+                    float beta = sigmoidf_fast(b[t][h]);
+                    gated_delta_step(state, query, key, value, decay, beta,
+                                     p->linear_key_head_dim, p->linear_value_head_dim);
 
-                float mean_square = 0.0f;
-                for (int d = 0; d < p->linear_value_head_dim; d++)
-                    mean_square += v[d] * v[d];
-                float norm_scale = 1.0f / sqrtf(mean_square / p->linear_value_head_dim + norm_eps);
-                for (int d = 0; d < p->linear_value_head_dim; d++) {
-                    v[d] *= norm_scale * w->linear_norm_weights[
-                        li * p->linear_value_head_dim + d];
-                    v[d] *= silu(s->linear_z[h * p->linear_value_head_dim + d]);
+                    float mean_square = 0.0f;
+                    for (int d = 0; d < p->linear_value_head_dim; d++)
+                        mean_square += value[d] * value[d];
+                    float norm_scale = 1.0f / sqrtf(mean_square / p->linear_value_head_dim + norm_eps);
+                    for (int d = 0; d < p->linear_value_head_dim; d++) {
+                        value[d] *= norm_scale * w->linear_norm_weights[
+                            li * p->linear_value_head_dim + d];
+                        value[d] *= silu(z[t][h * p->linear_value_head_dim + d]);
+                    }
                 }
             }
-            quantize(&s->hq, value, value_dim, p->group_size);
-            matmul(s->xb, &s->hq, w->linear_out + li, value_dim, p->dim, p->group_size);
+            for (int t = 0; t < count; t++)
+                quantize(&hq[t], qkv[t] + 2 * key_dim, value_dim, group_size);
+            matmul(xb, hq, count, w->linear_out + li, value_dim, p->dim, group_size);
         } else {
             int fl = p->version == 1 ? l : full_layer++;
-            float *attention_outputs[] = { s->q, s->k_full, s->v };
+            float *layer_keys = s->key_cache + fl * (uint64_t)p->seq_len * kv_dim;
+            float *layer_values = s->value_cache + fl * (uint64_t)p->seq_len * kv_dim;
+            for (int t = 0; t < count; t++)
+                v_out[t] = layer_values + (uint64_t)(pos + t) * kv_dim;
+            float **attention_outputs[] = { q, k_full, v_out };
             QuantizedTensor *attention_weights[] = {
                 w->wq + fl, w->wk + fl, w->wv + fl
             };
-            int attention_dimensions[] = {
-                p->version == 2 ? all_heads_dim * 2 : all_heads_dim,
-                kv_dim, kv_dim
-            };
-            matmul_batch(&s->xq, p->dim, 3,
-                         attention_outputs, attention_weights, attention_dimensions, p->group_size);
-            if (p->version == 2) {
-                for (int h = 0; h < p->n_heads; h++) {
-                    memcpy(s->q + h * p->head_dim,
-                           s->q + h * p->head_dim * 2, p->head_dim * sizeof(float));
-                    memcpy(s->q_gate + h * p->head_dim,
-                           s->q + h * p->head_dim * 2 + p->head_dim, p->head_dim * sizeof(float));
-                }
-            }
+            int attention_dimensions[] = { q_dim, kv_dim, kv_dim };
+            matmul_batch(xq, count, p->dim, 3,
+                         attention_outputs, attention_weights, attention_dimensions, group_size);
 
-            for (int h = 0; h < p->n_heads; h++) {
-                float *q = s->q + h * p->head_dim;
-                rmsnorm(q, q, w->q_norm_weights + fl * p->head_dim, p->head_dim,
-                        norm_eps, p->zero_centered_norm);
-                rope(q, p->head_dim, p->version == 2 ? p->rope_dim : p->head_dim,
-                     pos, s->rope_cos, s->rope_sin, p->seq_len);
-            }
-            s->k = s->key_cache + loff + pos * kv_dim;
-            for (int h = 0; h < p->n_kv_heads; h++) {
-                float *k = s->k_full + h * p->head_dim;
-                rmsnorm(k, k, w->k_norm_weights + fl * p->head_dim, p->head_dim,
-                        norm_eps, p->zero_centered_norm);
-                rope(k, p->head_dim, p->version == 2 ? p->rope_dim : p->head_dim,
-                     pos, s->rope_cos, s->rope_sin, p->seq_len);
-                memcpy(s->k + h * p->head_dim, k, p->head_dim * sizeof(float));
+            int rotary_dim = p->version == 2 ? p->rope_dim : p->head_dim;
+            for (int t = 0; t < count; t++) {
+                if (p->version == 2) {
+                    for (int h = 0; h < p->n_heads; h++) {
+                        memcpy(q_gate[t] + h * p->head_dim,
+                               q[t] + h * p->head_dim * 2 + p->head_dim, p->head_dim * sizeof(float));
+                        memmove(q[t] + h * p->head_dim,
+                                q[t] + h * p->head_dim * 2, p->head_dim * sizeof(float));
+                    }
+                }
+                for (int h = 0; h < p->n_heads; h++) {
+                    float *head = q[t] + h * p->head_dim;
+                    rmsnorm(head, head, w->q_norm_weights + fl * p->head_dim, p->head_dim,
+                            norm_eps, p->zero_centered_norm);
+                    rope(head, p->head_dim, rotary_dim, pos + t, s->rope_cos, s->rope_sin, p->seq_len);
+                }
+                float *k = layer_keys + (uint64_t)(pos + t) * kv_dim;
+                for (int h = 0; h < p->n_kv_heads; h++) {
+                    float *head = k_full[t] + h * p->head_dim;
+                    rmsnorm(head, head, w->k_norm_weights + fl * p->head_dim, p->head_dim,
+                            norm_eps, p->zero_centered_norm);
+                    rope(head, p->head_dim, rotary_dim, pos + t, s->rope_cos, s->rope_sin, p->seq_len);
+                    memcpy(k + h * p->head_dim, head, p->head_dim * sizeof(float));
+                }
             }
 
             int h;
             #pragma omp parallel for schedule(static)
             for (h = 0; h < p->n_heads; h++) {
-                float *q = s->q + h * p->head_dim;
                 float *att = s->att + h * p->seq_len;
-                for (int t = 0; t <= pos; t++) {
-                    float *k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * p->head_dim;
-                    att[t] = dot_f32(q, k, p->head_dim) * s->attention_scale;
-                }
-                softmax(att, pos + 1);
-                float *xb = s->xb + h * p->head_dim;
-                memset(xb, 0, p->head_dim * sizeof(float));
-                for (int t = 0; t <= pos; t++) {
-                    float *v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * p->head_dim;
-                    weighted_sum_f32(xb, v, att[t], p->head_dim);
-                }
-                if (p->version == 2) {
-                    for (int i = 0; i < p->head_dim; i++)
-                        xb[i] *= sigmoidf_fast(s->q_gate[h * p->head_dim + i]);
+                size_t kv_head = (size_t)(h / kv_mul) * p->head_dim;
+                for (int t = 0; t < count; t++) {
+                    float *query = q[t] + h * p->head_dim;
+                    float *out = xb[t] + h * p->head_dim;
+                    int length = pos + t + 1;
+                    for (int i = 0; i < length; i++)
+                        att[i] = dot_f32(query, layer_keys + (size_t)i * kv_dim + kv_head, p->head_dim)
+                            * s->attention_scale;
+                    softmax(att, length);
+                    memset(out, 0, p->head_dim * sizeof(float));
+                    for (int i = 0; i < length; i++)
+                        weighted_sum_f32(out, layer_values + (size_t)i * kv_dim + kv_head,
+                                         att[i], p->head_dim);
+                    if (p->version == 2) {
+                        for (int i = 0; i < p->head_dim; i++)
+                            out[i] *= sigmoidf_fast(q_gate[t][h * p->head_dim + i]);
+                    }
                 }
             }
-            quantize(&s->xq, s->xb, all_heads_dim, p->group_size);
-            matmul(s->xb, &s->xq, w->wo + fl, all_heads_dim, p->dim, p->group_size);
+            for (int t = 0; t < count; t++)
+                quantize(&xq[t], xb[t], all_heads_dim, group_size);
+            matmul(xb, xq, count, w->wo + fl, all_heads_dim, p->dim, group_size);
         }
 
-        // residual connection back into s->x
-        for (int i = 0; i < p->dim; i++)
-            s->x[i] += s->xb[i];
+        for (int t = 0; t < count; t++) {
+            // residual connection back into x
+            for (int i = 0; i < p->dim; i++)
+                x[t][i] += xb[t][i];
 
-        // ffn rmsnorm
-        rmsnorm(s->xb, s->x, w->rms_ffn_weight + l * p->dim, p->dim,
-                norm_eps, p->zero_centered_norm);
+            // ffn rmsnorm
+            rmsnorm(xb[t], x[t], w->rms_ffn_weight + l * p->dim, p->dim,
+                    norm_eps, p->zero_centered_norm);
+            quantize(&xq[t], xb[t], p->dim, group_size);
+        }
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x)
-        quantize(&s->xq, s->xb, p->dim, p->group_size);
-        float *ffn_outputs[] = { s->hb, s->hb2 };
+        float **ffn_outputs[] = { hb, hb2 };
         QuantizedTensor *ffn_weights[] = { w->w1 + l, w->w3 + l };
         int ffn_dimensions[] = { p->hidden_dim, p->hidden_dim };
-        matmul_batch(&s->xq, p->dim, 2, ffn_outputs, ffn_weights, ffn_dimensions, p->group_size);
+        matmul_batch(xq, count, p->dim, 2, ffn_outputs, ffn_weights, ffn_dimensions, group_size);
 
         // SwiGLU non-linearity
         // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
-        for (int i = 0; i < p->hidden_dim; i++)
-            s->hb[i] = silu(s->hb[i]) * s->hb2[i];
+        for (int t = 0; t < count; t++) {
+            for (int i = 0; i < p->hidden_dim; i++)
+                hb[t][i] = silu(hb[t][i]) * hb2[t][i];
+            quantize(&hq[t], hb[t], p->hidden_dim, group_size);
+        }
 
         // final matmul to get the output of the ffn
-        quantize(&s->hq, s->hb, p->hidden_dim, p->group_size);
-        matmul(s->xb, &s->hq, w->w2 + l, p->hidden_dim, p->dim, p->group_size);
+        matmul(xb, hq, count, w->w2 + l, p->hidden_dim, p->dim, group_size);
 
         // residual connection
-        for (int i = 0; i < p->dim; i++)
-            s->x[i] += s->xb[i];
+        for (int t = 0; t < count; t++)
+            for (int i = 0; i < p->dim; i++)
+                x[t][i] += xb[t][i];
     }
 
     if (!compute_logits)
         return NULL;
 
-    rmsnorm(s->x, s->x, w->rms_final_weight, p->dim, norm_eps, p->zero_centered_norm);
-    quantize(&s->xq, s->x, p->dim, p->group_size);
-    matmul(s->logits, &s->xq, w->wcls, p->dim, p->vocab_size, p->group_size);
+    float *last = x[count - 1];
+    rmsnorm(last, last, w->rms_final_weight, p->dim, norm_eps, p->zero_centered_norm);
+    quantize(&xq[0], last, p->dim, group_size);
+    matmul(&s->logits, xq, 1, w->wcls, p->dim, p->vocab_size, group_size);
     return s->logits;
 }
 
@@ -1423,7 +1494,7 @@ static int vulkan_prefill(Transformer *t, const int *tokens, int count, int pos0
         }
         if (vulkan_verify)
             for (int i = 0; i < batch; i++)
-                forward_cpu(t, tokens[done + i], pos0 + done + i, 0);
+                forward_cpu(t, tokens + done + i, 1, pos0 + done + i, 0);
         done += batch;
     }
     free(embeddings);
@@ -1448,7 +1519,7 @@ static float *forward(Transformer *transformer, int token, int pos, int compute_
         if (!vulkan_verify)
             return compute_logits ? s->logits : NULL;
         free(embedding);
-        float *cpu_logits = forward_cpu(transformer, token, pos, compute_logits);
+        float *cpu_logits = forward_cpu(transformer, &token, 1, pos, compute_logits);
         if (cpu_logits) {
             int gpu_best = 0, cpu_best = 0;
             for (int i = 0; i < vocab; i++) {
@@ -1465,7 +1536,7 @@ static float *forward(Transformer *transformer, int token, int pos, int compute_
         return cpu_logits;
     }
     #endif
-    return forward_cpu(transformer, token, pos, compute_logits);
+    return forward_cpu(transformer, &token, 1, pos, compute_logits);
 }
 
 // ----------------------------------------------------------------------------
@@ -1873,6 +1944,14 @@ struct rq_model {
     size_t active_sessions;
 };
 
+// The recurrent state after `length` tokens. Unlike the attention cache, which is indexed by
+// position, it cannot be cut back, so it is saved where a later prompt may continue from.
+enum { SNAPSHOT_SHARED, SNAPSHOT_PROMPT, SNAPSHOTS };
+typedef struct {
+    size_t length; // 0 if unused
+    float *state;  // convolution state, then recurrent state
+} Snapshot;
+
 struct rq_session {
     rq_model *model;
     Transformer transformer;
@@ -1882,6 +1961,11 @@ struct rq_session {
     size_t prompt_token_count;
     size_t prefill_position;
     size_t position;
+    size_t used_positions;  // cache rows that have been written since the last reset
+    size_t reused_tokens;
+    int *evaluated;         // the `position` tokens that the state and the cache stand for
+    size_t shared_length;   // leading prompt tokens that other prompts are likely to share
+    Snapshot snapshots[SNAPSHOTS];
     size_t max_new_tokens;
     size_t generated_tokens;
     int next_input_token;
@@ -2245,25 +2329,82 @@ char *build_summary_prompt(const char *text) {
 }
 #endif
 
-// Everything else in RunState is scratch that forward() overwrites before reading,
-// or the constant rotary tables. Only the used cache rows are cleared, so untouched
-// pages of a large context stay unmapped.
+static void recurrent_sizes(const Config *p, size_t *conv_values, size_t *recurrent_values) {
+    size_t value_dim = (size_t)p->linear_n_value_heads * (size_t)p->linear_value_head_dim;
+    size_t conv_dim = 2 * (size_t)p->linear_n_key_heads * (size_t)p->linear_key_head_dim + value_dim;
+    int hybrid = p->version == 2;
+    *conv_values = hybrid ? (size_t)p->n_linear_layers * conv_dim
+        * (size_t)(p->linear_conv_kernel_dim - 1) : 0;
+    *recurrent_values = hybrid ? (size_t)p->n_linear_layers * value_dim
+        * (size_t)p->linear_key_head_dim : 0;
+}
+
+static void save_snapshot(rq_session *session, int which) {
+    RunState *s = &session->transformer.state;
+    Snapshot *snapshot = &session->snapshots[which];
+    size_t conv, recurrent;
+    recurrent_sizes(&session->transformer.config, &conv, &recurrent);
+    if (!snapshot->state || snapshot->length == session->position)
+        return;
+    memcpy(snapshot->state, s->linear_conv_state, conv * sizeof(float));
+    memcpy(snapshot->state + conv, s->linear_recurrent_state, recurrent * sizeof(float));
+    snapshot->length = session->position;
+}
+
+// Keeps as much of the evaluated sequence as the new prompt starts with. At least the last
+// prompt token is evaluated again, because its logits are needed.
+static void reuse_prefix(rq_session *session) {
+    RunState *s = &session->transformer.state;
+    size_t limit = session->prompt_token_count - 1, common = 0, reused = 0;
+    if (limit > session->position)
+        limit = session->position;
+    while (common < limit && session->evaluated[common] == session->prompt_tokens[common])
+        common++;
+    if (session->transformer.config.version != 2 || common == session->position) {
+        reused = common;
+    } else {
+        size_t conv, recurrent;
+        Snapshot *best = NULL;
+        for (int i = 0; i < SNAPSHOTS; i++) {
+            Snapshot *snapshot = &session->snapshots[i];
+            if (snapshot->length > reused && snapshot->length <= common) {
+                best = snapshot;
+                reused = snapshot->length;
+            }
+        }
+        if (best) {
+            recurrent_sizes(&session->transformer.config, &conv, &recurrent);
+            memcpy(s->linear_conv_state, best->state, conv * sizeof(float));
+            memcpy(s->linear_recurrent_state, best->state + conv, recurrent * sizeof(float));
+        }
+    }
+    // the cache behind the reused part is about to be overwritten
+    for (int i = 0; i < SNAPSHOTS; i++)
+        if (session->snapshots[i].length > reused)
+            session->snapshots[i].length = 0;
+    session->position = reused;
+    session->prefill_position = reused;
+    session->reused_tokens = reused;
+}
+
+// Everything else in RunState is scratch that forward() overwrites before reading, or the
+// constant rotary tables; forward() clears the recurrent state at position 0. Only the used
+// cache rows are cleared, so untouched pages of a large context stay unmapped.
 static void clear_run_state(RunState *s, const Config *p, size_t used_positions) {
     size_t kv_dim = (size_t)p->n_kv_heads * (size_t)p->head_dim;
+    size_t conv, recurrent;
     int cache_layers = p->version == 2 ? p->n_full_layers : p->n_layers;
     for (int layer = 0; layer < cache_layers; layer++) {
         size_t offset = (size_t)layer * (size_t)p->seq_len * kv_dim;
         memset(s->key_cache + offset, 0, used_positions * kv_dim * sizeof(float));
         memset(s->value_cache + offset, 0, used_positions * kv_dim * sizeof(float));
     }
-    if (p->version == 2) {
-        size_t value_dim = (size_t)p->linear_n_value_heads * (size_t)p->linear_value_head_dim;
-        size_t conv_dim = 2 * (size_t)p->linear_n_key_heads * (size_t)p->linear_key_head_dim + value_dim;
-        memset(s->linear_conv_state, 0, (size_t)p->n_linear_layers * conv_dim
-            * (size_t)(p->linear_conv_kernel_dim - 1) * sizeof(float));
-        memset(s->linear_recurrent_state, 0, (size_t)p->n_linear_layers * value_dim
-            * (size_t)p->linear_key_head_dim * sizeof(float));
-    }
+    memset(s->logits, 0, (size_t)p->vocab_size * sizeof(float));
+    recurrent_sizes(p, &conv, &recurrent);
+    if (conv)
+        memset(s->linear_conv_state, 0, conv * sizeof(float));
+    if (recurrent)
+        memset(s->linear_recurrent_state, 0, recurrent * sizeof(float));
 }
 
 rq_status rq_model_open(
@@ -2324,10 +2465,24 @@ rq_status rq_model_get_info(const rq_model *model, rq_model_info *info) {
     info->vocab_size = config->vocab_size;
     info->context_length = config->seq_len;
     info->mapped_bytes = (uint64_t)model->transformer.file_size;
+    size_t conv, recurrent;
+    recurrent_sizes(config, &conv, &recurrent);
     info->session_bytes = layout_run_state(NULL, config)
+        + (uint64_t)SNAPSHOTS * (conv + recurrent) * sizeof(float)
+        + (uint64_t)config->seq_len * sizeof(int)
         + (uint64_t)config->vocab_size * sizeof(ProbIndex) + sizeof(rq_session);
     info->heap_bytes = model->tokenizer.heap_bytes + sizeof(rq_model);
     return RQ_OK;
+}
+
+static void free_session(rq_session *session) {
+    free(session->prompt_tokens);
+    free(session->evaluated);
+    for (int i = 0; i < SNAPSHOTS; i++)
+        free(session->snapshots[i].state);
+    free_sampler(&session->sampler);
+    free_run_state(&session->transformer.state);
+    free(session);
 }
 
 rq_status rq_session_create(
@@ -2360,9 +2515,16 @@ rq_status rq_session_create(
     session->seed = seed == 0 ? (uint64_t)time(NULL) : seed;
     build_sampler(&session->sampler, model->transformer.config.vocab_size,
                   temperature, top_p, session->seed);
-    if (!session->sampler.probindex) {
-        free_run_state(&session->transformer.state);
-        free(session);
+    size_t conv, recurrent;
+    recurrent_sizes(&session->transformer.config, &conv, &recurrent);
+    session->evaluated = malloc((size_t)model->transformer.config.seq_len * sizeof(int));
+    int ok = session->sampler.probindex && session->evaluated;
+    for (int i = 0; ok && conv + recurrent > 0 && i < SNAPSHOTS; i++) {
+        session->snapshots[i].state = malloc((conv + recurrent) * sizeof(float));
+        ok = session->snapshots[i].state != NULL;
+    }
+    if (!ok) {
+        free_session(session);
         return RQ_OUT_OF_MEMORY;
     }
     cancel_flag_set(&session->cancel_requested, 0);
@@ -2371,15 +2533,14 @@ rq_status rq_session_create(
     return RQ_OK;
 }
 
-rq_status rq_session_reset(rq_session *session) {
-    if (!session)
-        return RQ_INVALID_ARGUMENT;
-    clear_run_state(&session->transformer.state, &session->transformer.config, session->position);
+// Ends the current prompt, keeping the evaluated tokens for reuse_prefix().
+static void end_prompt(rq_session *session) {
     free(session->prompt_tokens);
     session->prompt_tokens = NULL;
     session->prompt_token_count = 0;
     session->prefill_position = 0;
-    session->position = 0;
+    session->reused_tokens = 0;
+    session->shared_length = 0;
     session->max_new_tokens = 0;
     session->generated_tokens = 0;
     session->next_input_token = 0;
@@ -2389,19 +2550,31 @@ rq_status rq_session_reset(rq_session *session) {
     session->terminal_status = RQ_OK;
     session->sampler.rng_state = session->seed;
     cancel_flag_set(&session->cancel_requested, 0);
+}
+
+rq_status rq_session_reset(rq_session *session) {
+    if (!session)
+        return RQ_INVALID_ARGUMENT;
+    size_t conv, recurrent;
+    recurrent_sizes(&session->transformer.config, &conv, &recurrent);
+    clear_run_state(&session->transformer.state, &session->transformer.config, session->used_positions);
+    for (int i = 0; i < SNAPSHOTS; i++) {
+        if (session->snapshots[i].state)
+            memset(session->snapshots[i].state, 0, (conv + recurrent) * sizeof(float));
+        session->snapshots[i].length = 0;
+    }
+    end_prompt(session);
+    session->position = 0;
+    session->used_positions = 0;
     return RQ_OK;
 }
 
 rq_status rq_session_destroy(rq_session *session) {
     if (!session)
         return RQ_INVALID_ARGUMENT;
-    rq_model *model = session->model;
-    free(session->prompt_tokens);
-    free_sampler(&session->sampler);
-    free_run_state(&session->transformer.state);
-    if (model && model->active_sessions > 0)
-        model->active_sessions--;
-    free(session);
+    if (session->model->active_sessions > 0)
+        session->model->active_sessions--;
+    free_session(session);
     return RQ_OK;
 }
 
@@ -2508,7 +2681,7 @@ rq_status rq_model_count_tokens(
 
 // Takes ownership of `tokens`.
 static rq_status start_tokens(
-    rq_session *session, int *tokens, size_t token_count, size_t max_new_tokens
+    rq_session *session, int *tokens, size_t token_count, size_t shared_length, size_t max_new_tokens
 ) {
     size_t context_length = (size_t)session->transformer.config.seq_len;
     if (token_count > context_length || max_new_tokens > context_length - token_count) {
@@ -2518,7 +2691,9 @@ static rq_status start_tokens(
     session->prompt_tokens = tokens;
     session->prompt_token_count = token_count;
     session->max_new_tokens = max_new_tokens;
+    session->shared_length = shared_length;
     session->started = 1;
+    reuse_prefix(session);
     return RQ_OK;
 }
 
@@ -2533,16 +2708,14 @@ rq_status rq_session_start(
 ) {
     if (!session)
         return RQ_INVALID_ARGUMENT;
-    rq_status status = rq_session_reset(session);
-    if (status != RQ_OK)
-        return status;
+    end_prompt(session);
     if (max_new_tokens == 0 || max_new_tokens > (size_t)session->transformer.config.seq_len)
         return RQ_INVALID_ARGUMENT;
     int *tokens = NULL;
     size_t token_count = 0;
-    status = encode_prompt(session->model, prompt, prompt_length, system_prompt,
-                           system_prompt_length, format, &tokens, &token_count);
-    return status == RQ_OK ? start_tokens(session, tokens, token_count, max_new_tokens) : status;
+    rq_status status = encode_prompt(session->model, prompt, prompt_length, system_prompt,
+                                     system_prompt_length, format, &tokens, &token_count);
+    return status == RQ_OK ? start_tokens(session, tokens, token_count, 0, max_new_tokens) : status;
 }
 
 typedef struct {
@@ -2566,9 +2739,11 @@ static void chat_content(ChatEncoder *encoder, const rq_message *message) {
 // Encodes a conversation with the exported templates. Those only cover one user turn, so
 // longer conversations rebuild the ChatML turns that the templates are made of.
 static rq_status encode_chat(
-    rq_model *model, const rq_message *messages, size_t count, int **out_tokens, size_t *out_count
+    rq_model *model, const rq_message *messages, size_t count,
+    int **out_tokens, size_t *out_count, size_t *out_shared_length
 ) {
     static const char assistant_header[] = "<|im_start|>assistant\n";
+    static const char before_result[] = "<tool_response>\n", after_result[] = "\n</tool_response>";
     const size_t header_length = sizeof(assistant_header) - 1;
     if (!messages || count == 0)
         return RQ_INVALID_ARGUMENT;
@@ -2576,9 +2751,15 @@ static rq_status encode_chat(
     if ((count - first) % 2 != 1)
         return RQ_INVALID_ARGUMENT;
     uint64_t capacity = 2 * sizeof(model->tokenizer.prompt_template);
+    size_t last_question = first;
     for (size_t i = 0; i < count; i++) {
         rq_role expected = i < first ? RQ_ROLE_SYSTEM
             : (i - first) % 2 == 0 ? RQ_ROLE_USER : RQ_ROLE_ASSISTANT;
+        if (messages[i].role == RQ_ROLE_USER)
+            last_question = i;
+        // a tool result takes the place of a user message, but not of the first one
+        if (messages[i].role == RQ_ROLE_TOOL && i > first)
+            expected = expected == RQ_ROLE_USER ? RQ_ROLE_TOOL : expected;
         if (messages[i].role != expected || (messages[i].length > 0 && !messages[i].content) ||
             (messages[i].length > 0 && memchr(messages[i].content, '\0', messages[i].length)))
             return RQ_INVALID_ARGUMENT;
@@ -2599,6 +2780,9 @@ static rq_status encode_chat(
     if (count - first > 1 && !header)
         return RQ_FORMAT_ERROR;
     size_t turn_end_length = header ? (size_t)(header - reply_start) : 0;
+    // The template may put text between the header and the reply, such as an empty thinking
+    // block. The model saw it when it wrote the replies since the last question.
+    const char *reply_lead = header ? header + header_length : "";
 
     ChatEncoder encoder = {&model->tokenizer, malloc((size_t)capacity * sizeof(int)), (int)capacity, 0, 1};
     if (!encoder.tokens)
@@ -2618,11 +2802,18 @@ static rq_status encode_chat(
         chat_template_text(&encoder, before_user, before_user_length);
     }
     for (size_t i = first; i < count; i++) {
-        if (messages[i].role == RQ_ROLE_ASSISTANT)
+        if (messages[i].role == RQ_ROLE_ASSISTANT) {
             chat_template_text(&encoder, assistant_header, header_length);
-        else if (i > first)
+            if (i > last_question)
+                chat_template_text(&encoder, reply_lead, strlen(reply_lead));
+        } else if (i > first) {
             chat_template_text(&encoder, before_user, before_user_length);
+        }
+        if (messages[i].role == RQ_ROLE_TOOL)
+            chat_template_text(&encoder, before_result, sizeof(before_result) - 1);
         chat_content(&encoder, &messages[i]);
+        if (messages[i].role == RQ_ROLE_TOOL)
+            chat_template_text(&encoder, after_result, sizeof(after_result) - 1);
         if (i + 1 < count)
             chat_template_text(&encoder, reply_start, turn_end_length);
         else
@@ -2636,6 +2827,12 @@ static rq_status encode_chat(
         free(encoder.tokens);
         return RQ_OUT_OF_MEMORY;
     }
+    // Other prompts can share everything up to the control token that opens the first user
+    // turn. No merge crosses a control token, so its position is certain.
+    *out_shared_length = 0;
+    for (int i = 1; first && i < encoder.count && *out_shared_length == 0; i++)
+        if (encoder.tokens[i] == encoder.tokens[0])
+            *out_shared_length = (size_t)i;
     *out_tokens = encoder.tokens;
     *out_count = (size_t)encoder.count;
     return RQ_OK;
@@ -2650,7 +2847,8 @@ rq_status rq_model_count_chat_tokens(
     if (!model)
         return RQ_INVALID_ARGUMENT;
     int *tokens = NULL;
-    rq_status status = encode_chat(model, messages, count, &tokens, token_count);
+    size_t shared_length;
+    rq_status status = encode_chat(model, messages, count, &tokens, token_count, &shared_length);
     free(tokens);
     return status;
 }
@@ -2660,15 +2858,15 @@ rq_status rq_session_start_chat(
 ) {
     if (!session)
         return RQ_INVALID_ARGUMENT;
-    rq_status status = rq_session_reset(session);
-    if (status != RQ_OK)
-        return status;
+    end_prompt(session);
     if (max_new_tokens == 0 || max_new_tokens > (size_t)session->transformer.config.seq_len)
         return RQ_INVALID_ARGUMENT;
     int *tokens = NULL;
     size_t token_count = 0;
-    status = encode_chat(session->model, messages, count, &tokens, &token_count);
-    return status == RQ_OK ? start_tokens(session, tokens, token_count, max_new_tokens) : status;
+    size_t shared_length = 0;
+    rq_status status = encode_chat(session->model, messages, count, &tokens, &token_count, &shared_length);
+    return status == RQ_OK
+        ? start_tokens(session, tokens, token_count, shared_length, max_new_tokens) : status;
 }
 
 rq_status rq_session_get_progress(const rq_session *session, rq_progress *progress) {
@@ -2677,6 +2875,7 @@ rq_status rq_session_get_progress(const rq_session *session, rq_progress *progre
     progress->prompt_tokens = session->prompt_token_count;
     progress->prefilled_tokens = session->prefill_position;
     progress->generated_tokens = session->generated_tokens;
+    progress->reused_tokens = session->reused_tokens;
     return RQ_OK;
 }
 
@@ -2694,6 +2893,15 @@ rq_status rq_session_logits(const rq_session *session, const float **logits, siz
     *logits = session->transformer.state.logits;
     *count = (size_t)session->transformer.config.vocab_size;
     return RQ_OK;
+}
+
+// Feeds consecutive tokens to the model and remembers them.
+static void evaluate(rq_session *session, const int *tokens, int count, int compute_logits) {
+    forward_cpu(&session->transformer, tokens, count, (int)session->position, compute_logits);
+    memcpy(session->evaluated + session->position, tokens, (size_t)count * sizeof(int));
+    session->position += (size_t)count;
+    if (session->position > session->used_positions)
+        session->used_positions = session->position;
 }
 
 rq_status rq_session_prefill(
@@ -2724,12 +2932,24 @@ rq_status rq_session_prefill(
             session->terminal_status = RQ_CANCELLED;
             return RQ_CANCELLED;
         }
-        int token = session->prompt_tokens[session->prefill_position];
-        int is_last = session->prefill_position + 1 == session->prompt_token_count;
-        forward(&session->transformer, token, (int)session->position, is_last);
-        session->prefill_position++;
-        session->position++;
-        (*processed_tokens)++;
+        // stop where a snapshot is due: after the shared part and before the last token
+        size_t position = session->prefill_position, last = session->prompt_token_count - 1;
+        size_t count = session->prompt_token_count - position;
+        if (position < session->shared_length && count > session->shared_length - position)
+            count = session->shared_length - position;
+        else if (position < last && count > last - position)
+            count = last - position;
+        if (count > max_tokens - *processed_tokens)
+            count = max_tokens - *processed_tokens;
+        if (count > MAX_BATCH)
+            count = MAX_BATCH;
+        evaluate(session, session->prompt_tokens + position, (int)count, position == last);
+        session->prefill_position += count;
+        *processed_tokens += count;
+        if (session->position == session->shared_length)
+            save_snapshot(session, SNAPSHOT_SHARED);
+        else if (session->position == last)
+            save_snapshot(session, SNAPSHOT_PROMPT);
         if (cancel_flag_get(&session->cancel_requested)) {
             session->finished = 1;
             session->terminal_status = RQ_CANCELLED;
@@ -2776,9 +2996,7 @@ rq_status rq_session_next(
             session->terminal_status = RQ_DONE;
             return RQ_DONE;
         }
-        forward(&session->transformer, session->next_input_token,
-                (int)session->position, 1);
-        session->position++;
+        evaluate(session, &session->next_input_token, 1, 1);
         if (cancel_flag_get(&session->cancel_requested)) {
             session->finished = 1;
             session->terminal_status = RQ_CANCELLED;

@@ -30,11 +30,13 @@ static void test_quantized_matmul(void) {
         for (int j = 0; j < ROWS * 3; j++)
             ws[j] = (j % 7 + 1) * 0.0625f;
 
-        matmul(output, &x, &w, n, ROWS, group_size);
-        float *outputs[] = {batch_output, output};
+        float *output_lane = output;
+        matmul(&output_lane, &x, 1, &w, n, ROWS, group_size);
+        float *lanes[] = {batch_output, output};
+        float **outputs[] = {&lanes[0], &lanes[1]};
         QuantizedTensor *weights[] = {&w, &w};
         const int dimensions[] = {ROWS, ROWS - 1};
-        matmul_batch(&x, n, 2, outputs, weights, dimensions, group_size);
+        matmul_batch(&x, 1, n, 2, outputs, weights, dimensions, group_size);
         for (int row = 0; row < ROWS; row++) {
             float expected = 0.0f;
             for (int j = 0; j < n; j += group_size) {

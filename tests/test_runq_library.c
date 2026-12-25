@@ -111,11 +111,121 @@ static void test_chat(rq_model *model, rq_session *session) {
     CHECK(rq_model_count_chat_tokens(model, messages + 3, 1, &count) == RQ_OK);
     CHECK(count == expected - 1 + strlen("<|im_end|>"));
 
+    /* a tool result is marked as such; its content is text as well */
+    {
+        static const char written[] =
+            "<|im_start|>U\nhe<|im_end|>\n<|im_start|>assistant\nll<|im_end|>\n"
+            "<|im_start|>U\n<tool_response>\nz\n</tool_response><|im_end|>\n<|im_start|>assistant\n";
+        messages[3] = message(RQ_ROLE_TOOL, "z");
+        CHECK(rq_model_count_chat_tokens(model, messages + 1, 3, &count) == RQ_OK);
+        CHECK(rq_model_count_tokens(model, written, strlen(written), NULL, 0, RQ_PROMPT_RAW, &expected) == RQ_OK);
+        CHECK(count == expected);
+        CHECK(rq_model_count_chat_tokens(model, messages + 3, 1, &count) == RQ_INVALID_ARGUMENT);
+        messages[2] = message(RQ_ROLE_TOOL, "z");
+        CHECK(rq_model_count_chat_tokens(model, messages + 1, 2, &count) == RQ_INVALID_ARGUMENT);
+        messages[2] = message(RQ_ROLE_ASSISTANT, "ll");
+    }
+
     CHECK(rq_model_count_chat_tokens(model, messages, 0, &count) == RQ_INVALID_ARGUMENT);
     CHECK(rq_model_count_chat_tokens(model, messages, 1, &count) == RQ_INVALID_ARGUMENT);
     CHECK(rq_model_count_chat_tokens(model, messages, 3, &count) == RQ_INVALID_ARGUMENT);
     CHECK(rq_model_count_chat_tokens(model, messages + 2, 2, &count) == RQ_INVALID_ARGUMENT);
+    messages[3] = message(RQ_ROLE_USER, "z");
     CHECK(rq_session_start_chat(session, messages, 4, FIXTURE_SEQ - 1) == RQ_CONTEXT_OVERFLOW);
+}
+
+/* What the template puts before a reply is repeated for the replies since the last question,
+ * so that a tool loop continues exactly the text the model has seen. */
+static void test_reply_lead(void) {
+    static const char written[] =
+        "<|im_start|>U\nhe<|im_end|>\n<|im_start|>assistant\nll<|im_end|>\n"
+        "<|im_start|>U\nx<|im_end|>\n<|im_start|>assistant\n<t>ll<|im_end|>\n"
+        "<|im_start|>U\n<tool_response>\nz\n</tool_response><|im_end|>\n<|im_start|>assistant\n<t>";
+    rq_message messages[5];
+    rq_model *model = NULL;
+    size_t count = 0, expected = 1;
+    messages[0] = message(RQ_ROLE_USER, "he");
+    messages[1] = message(RQ_ROLE_ASSISTANT, "ll");
+    messages[2] = message(RQ_ROLE_USER, "x");
+    messages[3] = message(RQ_ROLE_ASSISTANT, "ll");
+    messages[4] = message(RQ_ROLE_TOOL, "z");
+    CHECK(rq_model_open(path, 0, 1, &model) == RQ_OK);
+    if (!model) return;
+    CHECK(rq_model_count_chat_tokens(model, messages, 5, &count) == RQ_OK);
+    CHECK(rq_model_count_tokens(model, written, strlen(written), NULL, 0, RQ_PROMPT_RAW, &expected) == RQ_OK);
+    CHECK(count == expected);
+    CHECK(rq_model_close(model) == RQ_OK);
+}
+
+static size_t reused(rq_session *session) {
+    rq_progress progress = {sizeof(progress), 0, 0, 0, 0};
+    CHECK(rq_session_get_progress(session, &progress) == RQ_OK);
+    return progress.reused_tokens;
+}
+
+/* Runs a conversation in a session with a past and in a cleared one. */
+static size_t run_both(rq_session *session, rq_session *fresh, const rq_message *messages,
+                       size_t count, size_t new_tokens, size_t chunk, Trace *trace) {
+    static Trace expected;
+    size_t taken;
+    memset(trace, 0, sizeof(*trace));
+    memset(&expected, 0, sizeof(expected));
+    CHECK(rq_session_start_chat(session, messages, count, new_tokens) == RQ_OK);
+    taken = reused(session);
+    prefill(session, chunk);
+    while (step(session, trace)) {}
+    CHECK(rq_session_reset(fresh) == RQ_OK);
+    CHECK(rq_session_start_chat(fresh, messages, count, new_tokens) == RQ_OK);
+    CHECK(reused(fresh) == 0);
+    prefill(fresh, 1);
+    while (step(fresh, &expected)) {}
+    CHECK(same(trace, &expected));
+    return taken;
+}
+
+/* Continuing from earlier work must be invisible in the results. */
+static void test_reuse(rq_model *model, rq_session *session, rq_session *fresh, int version) {
+    static Trace trace;
+    static const char *const contents[] = {"he", "hello", "x", "xy", "xyz", "lll", ""};
+    const size_t system = 6; /* start, "S", newline, "q", end, newline */
+    rq_message messages[4] = {
+        message(RQ_ROLE_SYSTEM, "q"), message(RQ_ROLE_USER, "hello"),
+        message(RQ_ROLE_ASSISTANT, "ll"), message(RQ_ROLE_TOOL, "x")
+    };
+    size_t length, processed, reuses = 0;
+    unsigned random = 3;
+    CHECK(rq_session_reset(session) == RQ_OK);
+    CHECK(run_both(session, fresh, messages, 2, 4, 8, &trace) == 0);
+    /* the same prompt again, another question, and an exchange that continues the first */
+    CHECK(rq_model_count_chat_tokens(model, messages, 2, &length) == RQ_OK);
+    CHECK(run_both(session, fresh, messages, 2, 4, 8, &trace) == length - 1);
+    messages[1] = message(RQ_ROLE_USER, "other");
+    CHECK(run_both(session, fresh, messages, 2, 4, 3, &trace) == (version == 1 ? system + 3 : system));
+    CHECK(rq_model_count_chat_tokens(model, messages, 2, &length) == RQ_OK);
+    CHECK(run_both(session, fresh, messages, 4, 4, 8, &trace) >= length - 1);
+
+    /* a prompt abandoned half way leaves a usable start */
+    messages[1] = message(RQ_ROLE_USER, "another one");
+    CHECK(rq_session_start_chat(session, messages, 2, 4) == RQ_OK);
+    CHECK(rq_session_prefill(session, 7, &processed) == RQ_OK && rq_session_cancel(session) == RQ_OK);
+    CHECK(rq_session_prefill(session, 7, &processed) == RQ_CANCELLED);
+    CHECK(run_both(session, fresh, messages, 2, 4, 8, &trace) == (version == 1 ? system + 3 : system) + 7);
+
+    for (int round = 0; round < 60; round++) {
+        size_t count;
+        random = random * 1103515245u + 12345u;
+        count = (random >> 16) % 3 == 0 ? 4 : 2;
+        messages[0] = message(RQ_ROLE_SYSTEM, (random >> 18) % 4 == 0 ? "r" : "q");
+        messages[1] = message(RQ_ROLE_USER, contents[(random >> 20) % 7]);
+        messages[2] = message(RQ_ROLE_ASSISTANT, contents[(random >> 23) % 7]);
+        messages[3] = message((random >> 26) % 2 ? RQ_ROLE_TOOL : RQ_ROLE_USER, contents[(random >> 27) % 7]);
+        if (count == 4 && messages[3].role == RQ_ROLE_TOOL)
+            messages[1].length = 0;
+        reuses += run_both(session, fresh, messages + (round % 5 == 0), count - (round % 5 == 0), 3,
+                           1 + round % 9, &trace) > 0;
+    }
+    CHECK(reuses > 20);
+    CHECK(rq_session_reset(session) == RQ_OK);
 }
 
 static void test_inference(int version) {
@@ -123,7 +233,7 @@ static void test_inference(int version) {
     rq_model *model = NULL;
     rq_session *first = NULL, *second = NULL;
     rq_model_info info = {sizeof(info), 0, 0, 0, 0, 0, 0, 0};
-    rq_progress progress = {sizeof(progress), 0, 0, 0};
+    rq_progress progress = {sizeof(progress), 0, 0, 0, 0};
     size_t processed, count;
     const float *logits;
     const char *text;
@@ -153,6 +263,13 @@ static void test_inference(int version) {
     if (a.count == MAX_STEPS)
         CHECK(rq_session_next(first, &token, &text, &processed) == RQ_DONE);
 
+    /* tokens evaluated in groups of any size give the same results as one by one */
+    for (size_t chunk = 1; chunk <= 9; chunk++) {
+        CHECK(rq_session_reset(first) == RQ_OK);
+        run(first, prompt_b, chunk, &other);
+        CHECK(same(&other, &b));
+    }
+
     /* chunking must not change results, and dirty state must not leak into the next prompt */
     run(first, prompt_b, 1, &other);
     CHECK(same(&other, &b));
@@ -180,6 +297,7 @@ static void test_inference(int version) {
     CHECK(same(&mixed_a, &a) && same(&mixed_b, &b));
 
     /* cancellation is sticky in both phases and a restart is clean */
+    CHECK(rq_session_reset(first) == RQ_OK);
     CHECK(start(first, prompt_a) == RQ_OK);
     CHECK(rq_session_prefill(first, 3, &processed) == RQ_OK && processed == 3);
     CHECK(rq_session_get_progress(first, &progress) == RQ_OK);
@@ -209,6 +327,8 @@ static void test_inference(int version) {
     CHECK(rq_session_prefill(first, 1, &processed) == RQ_INVALID_STATE);
 
     test_chat(model, first);
+    test_reuse(model, first, second, version);
+    test_reply_lead();
     CHECK(rq_session_destroy(first) == RQ_OK);
     CHECK(rq_session_destroy(second) == RQ_OK);
 

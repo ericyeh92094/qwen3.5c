@@ -35,7 +35,8 @@ typedef enum rq_prompt_format {
 typedef enum rq_role {
     RQ_ROLE_SYSTEM = 0,
     RQ_ROLE_USER = 1,
-    RQ_ROLE_ASSISTANT = 2
+    RQ_ROLE_ASSISTANT = 2,
+    RQ_ROLE_TOOL = 3 /* the result of a tool that the preceding reply asked for */
 } rq_role;
 
 typedef struct rq_message {
@@ -61,6 +62,7 @@ typedef struct rq_progress {
     size_t prompt_tokens;
     size_t prefilled_tokens;
     size_t generated_tokens;
+    size_t reused_tokens; /* of the prompt, taken over from earlier work; part of prefilled_tokens */
 } rq_progress;
 
 /* Model and session calls belong to one owner thread, except rq_session_cancel.
@@ -94,9 +96,13 @@ rq_status rq_session_create(
     rq_session **out_session
 );
 rq_status rq_session_destroy(rq_session *session);
-/* Clears the KV, convolution and recurrent state, RNG, prompt and cancellation. */
+/* Clears the KV, convolution and recurrent state, RNG, prompt and cancellation, including
+ * everything kept for reuse. Starting a prompt does not need it. */
 rq_status rq_session_reset(rq_session *session);
-/* Resets the session first, which also drops a cancellation requested earlier.
+/* Ends the previous prompt and drops a cancellation requested earlier. If the new prompt
+ * starts with the same tokens, their evaluation is reused; the results are the same as
+ * without. For models with recurrent state that works from the end of the previous sequence,
+ * from just before the end of the previous prompt, and from the end of a system message.
  * RQ_CONTEXT_OVERFLOW means the prompt plus max_new_tokens does not fit.
  * Control tokens written in the prompt are interpreted; use rq_session_start_chat for
  * untrusted text. */
@@ -109,7 +115,9 @@ rq_status rq_session_start(
     rq_prompt_format format,
     size_t max_new_tokens
 );
-/* Performs at most max_tokens of prefill work; RQ_DONE means prefill is complete. */
+/* Performs at most max_tokens of prefill work; RQ_DONE means prefill is complete. Up to 8
+ * tokens are evaluated together, which takes much less time than one by one. A cancellation
+ * is noticed between such groups. */
 rq_status rq_session_prefill(
     rq_session *session,
     size_t max_tokens,
@@ -124,7 +132,8 @@ rq_status rq_session_next(
     size_t *token_text_length
 );
 /* Starts a conversation: an optional system message, then alternating user and assistant
- * messages ending with a user message. Message content is always plain text; unlike
+ * messages ending with a user message. After an assistant message there may be a tool result
+ * instead of a user message. Message content is always plain text; unlike
  * rq_session_start, strings such as <|im_end|> in it are not control tokens. More than one
  * user turn requires a ChatML template and returns RQ_FORMAT_ERROR otherwise. */
 rq_status rq_session_start_chat(
