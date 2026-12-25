@@ -16,8 +16,8 @@ static void test_quantized_matmul(void) {
     float xs[MAX_N], ws[ROWS * MAX_N], output[ROWS], batch_output[ROWS];
     QuantizedTensor x = {xq + 1, xs}, w = {wq + 1, ws};
     for (int g = 0; g < (int)(sizeof(groups) / sizeof(groups[0])); g++) {
-        GS = groups[g];
-        int n = 3 * GS;
+        int group_size = groups[g];
+        int n = 3 * group_size;
         for (int j = 0; j < n; j++)
             x.q[j] = (int8_t)((j * 73 % 256) - 128);
         for (int j = 0; j < ROWS * n; j++)
@@ -30,20 +30,20 @@ static void test_quantized_matmul(void) {
         for (int j = 0; j < ROWS * 3; j++)
             ws[j] = (j % 7 + 1) * 0.0625f;
 
-        matmul(output, &x, &w, n, ROWS);
+        matmul(output, &x, &w, n, ROWS, group_size);
         float *outputs[] = {batch_output, output};
         QuantizedTensor *weights[] = {&w, &w};
         const int dimensions[] = {ROWS, ROWS - 1};
-        matmul_batch(&x, n, 2, outputs, weights, dimensions);
+        matmul_batch(&x, n, 2, outputs, weights, dimensions, group_size);
         for (int row = 0; row < ROWS; row++) {
             float expected = 0.0f;
-            for (int j = 0; j < n; j += GS) {
+            for (int j = 0; j < n; j += group_size) {
                 int32_t sum = 0;
-                for (int k = 0; k < GS; k++)
+                for (int k = 0; k < group_size; k++)
                     sum += (int32_t)x.q[j + k] * w.q[row * n + j + k];
-                expected += (float)sum * ws[(row * n + j) / GS] * xs[j / GS];
+                expected += (float)sum * ws[(row * n + j) / group_size] * xs[j / group_size];
             }
-            check_close("matmul_row", matmul_row(&x, &w, n, row), expected);
+            check_close("matmul_row", matmul_row(&x, &w, n, row, group_size), expected);
             check_close("matmul", output[row], expected);
             check_close("matmul_batch", batch_output[row], expected);
         }

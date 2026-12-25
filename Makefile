@@ -1,6 +1,7 @@
 # choose your compiler, e.g. gcc/clang
 # example override to clang: make run CC=clang
 CC ?= cc
+AR ?= ar
 
 # the most basic way of building that is most likely to work on most systems
 .PHONY: run
@@ -11,6 +12,18 @@ run: runq.c
 # $ valgrind --leak-check=full ./run out/model.bin -n 3
 debug: runq.c
 	$(CC) -g $(CPPFLAGS) $(CFLAGS) -D_FILE_OFFSET_BITS=64 runq.c $(LDFLAGS) $(LDLIBS) -lm -o runq
+
+.PHONY: library
+library: librunq.a
+
+runq-library.o: runq.c runq.h
+	$(CC) -O3 $(CPPFLAGS) $(CFLAGS) -D_FILE_OFFSET_BITS=64 -DRUNQ_LIBRARY -c runq.c -o $@
+
+librunq.a: runq-library.o
+	$(AR) rcs $@ $<
+
+runq-library-test: tests/test_runq_library.c librunq.a runq.h
+	$(CC) -O3 $(CPPFLAGS) $(CFLAGS) -D_FILE_OFFSET_BITS=64 -I. tests/test_runq_library.c librunq.a $(LDFLAGS) $(LDLIBS) -lm -o $@
 
 # https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html
 # https://simonbyrne.github.io/notes/fastmath/
@@ -81,9 +94,10 @@ test-vulkan: vulkan
 	VKQ_VERIFY=1 ./runq $(MODEL) -m generate -i "The capital of France is" -t 0 -c 64
 
 .PHONY: test
-test: tests/test_runq_kernels.c runq.c
+test: tests/test_runq_kernels.c tests/test_runq_library.c runq.c runq.h runq-library-test
 	$(CC) -O3 $(CPPFLAGS) $(CFLAGS) -D_FILE_OFFSET_BITS=64 tests/test_runq_kernels.c $(LDFLAGS) $(LDLIBS) -lm -o runq-test
 	./runq-test
+	./runq-library-test
 
 .PHONY: win64
 win64:
@@ -100,4 +114,4 @@ gnuopenmp:
 
 .PHONY: clean
 clean:
-	rm -f runq runq-test
+	rm -f runq runq-test runq-library.o librunq.a runq-library-test

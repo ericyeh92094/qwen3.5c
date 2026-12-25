@@ -45,6 +45,27 @@ compiler and OpenMP runtime must be installed. For a portable binary, use
 Run `make test` to check the CPU kernels; pass the same architecture flags in
 `CFLAGS` when testing a specialized build.
 
+### Embeddable C library
+
+`make library` builds the CPU-only static library `librunq.a`; include `runq.h`
+from a C or C++ consumer. The library build excludes the CLI `main` and Vulkan
+backend. Link the math library (`-lm`) and use the same target-specific
+`CFLAGS`, `LDFLAGS`, and `LDLIBS` used to build the library. The public C API
+is provisional (`RQ_ABI_VERSION` 1).
+
+The model owns the shared checkpoint weights and tokenizer. Each session owns
+its inference state and sampler, so sessions can be interleaved on one owner
+thread. Close a model only after destroying all its sessions; otherwise
+`rq_model_close` returns `RQ_BUSY`. `rq_session_cancel` is the only operation
+intended to be called from a separate cancellation thread while that session
+remains alive. `rq_session_prefill` bounds each prefill call by the requested
+token count, and `rq_session_next` returns one generated token at a time. The
+token text is borrowed from the model and remains valid until it is closed.
+
+The checkpoint must be in this engine's exported format and have the tokenizer
+and prompt-template sidecars required by the selected tokenizer mode. Build and
+run the focused kernel and API tests with `make test`.
+
 On x86-64 CPUs supporting both AVX2 and FMA, `make intel` enables those
 instructions and OpenMP. It is not safe to run on CPUs lacking either feature.
 For example:
