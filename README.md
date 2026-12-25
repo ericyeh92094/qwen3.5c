@@ -79,8 +79,15 @@ and repeated system messages cheap; `rq_session_get_progress` reports `reused_to
 `rq_session_reset` to erase the previous conversation from memory.
 
 `rq_session_prefill` evaluates up to 8 tokens together. On four Cortex-A76 cores (RK3588S)
-Qwen3.5-2B reads a prompt at 32 tokens/s in groups of 4, compared with 13 one by one. Groups
-of 8 are no faster there and take longer to cancel.
+four tokens of Qwen3.5-2B take 88 ms, one takes 77 ms. Groups of 8 are no faster per token
+there and take longer to cancel.
+
+For the same reason generation predicts up to 3 tokens from repeated text and evaluates them
+together with the last one. Each token is still sampled from its own logits, and predictions
+that differ are undone, so the result is exactly the same as without. Quotes, lists and
+function calls become up to twice as fast; other text stays about as fast as before.
+`rq_session_set_draft_text` names text to expect, `rq_session_set_max_draft` turns this off,
+and `rq_session_get_progress` reports `drafted_tokens`.
 
 The checkpoint must be in this engine's exported format and have the tokenizer
 and prompt-template sidecars required by the selected tokenizer mode. Build and

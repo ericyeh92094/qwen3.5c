@@ -49,6 +49,30 @@ static void test_quantized_matmul(void) {
             check_close("matmul", output[row], expected);
             check_close("matmul_batch", batch_output[row], expected);
         }
+
+        // several inputs at once give exactly the results of each one alone
+        static float together[MAX_BATCH][ROWS], alone[MAX_BATCH][ROWS];
+        int8_t inputs_q[MAX_BATCH][MAX_N];
+        float inputs_s[MAX_BATCH][3], *together_lanes[MAX_BATCH];
+        QuantizedTensor inputs[MAX_BATCH];
+        for (int t = 0; t < MAX_BATCH; t++) {
+            for (int j = 0; j < n; j++)
+                inputs_q[t][j] = (int8_t)((j * (31 + 2 * t) + t) % 255 - 127);
+            for (int j = 0; j < 3; j++)
+                inputs_s[t][j] = 0.013f * (t + 1) / (j + 3);
+            inputs[t] = (QuantizedTensor) {inputs_q[t], inputs_s[t]};
+            together_lanes[t] = together[t];
+            float *lane = alone[t];
+            matmul(&lane, &inputs[t], 1, &w, n, ROWS, group_size);
+        }
+        for (int count = 1; count <= MAX_BATCH; count++) {
+            memset(together, 0, sizeof(together));
+            matmul(together_lanes, inputs, count, &w, n, ROWS, group_size);
+            if (memcmp(together, alone, (size_t)count * sizeof(alone[0])) != 0) {
+                fprintf(stderr, "%d inputs with groups of %d differ from single ones\n", count, group_size);
+                exit(EXIT_FAILURE);
+            }
+        }
     }
 }
 

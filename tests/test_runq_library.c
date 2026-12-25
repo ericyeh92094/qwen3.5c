@@ -172,7 +172,7 @@ static void test_reply_lead(void) {
 }
 
 static size_t reused(rq_session *session) {
-    rq_progress progress = {sizeof(progress), 0, 0, 0, 0};
+    rq_progress progress = {sizeof(progress), 0, 0, 0, 0, 0};
     CHECK(rq_session_get_progress(session, &progress) == RQ_OK);
     return progress.reused_tokens;
 }
@@ -242,12 +242,156 @@ static void test_reuse(rq_model *model, rq_session *session, rq_session *fresh, 
     CHECK(rq_session_reset(session) == RQ_OK);
 }
 
+static size_t drafted(rq_session *session) {
+    rq_progress progress = {sizeof(progress), 0, 0, 0, 0, 0};
+    CHECK(rq_session_get_progress(session, &progress) == RQ_OK);
+    return progress.drafted_tokens;
+}
+
+/* Predictions, right or wrong, change nothing but the number of evaluations. */
+static void test_drafts(rq_model *model, int version) {
+    static Trace expected, actual;
+    static const char *const prompts[] = {"he", "hello", "xyxyxyxy", "zz"};
+    size_t correct = 0;
+    for (int variant = 0; variant < 24; variant++) {
+        const char *prompt = prompts[variant % 4];
+        float temperature = variant % 3 == 0 ? 0.0f : variant % 3 == 1 ? 0.3f : 1.0f;
+        rq_session *plain = NULL, *drafting = NULL;
+        char likely[MAX_STEPS * 16 + 1];
+        size_t length = 0;
+        CHECK(rq_session_create(model, 5 + variant, temperature, 0.9f, &plain) == RQ_OK);
+        CHECK(rq_session_create(model, 5 + variant, temperature, 0.9f, &drafting) == RQ_OK);
+        if (!plain || !drafting) return;
+        CHECK(rq_session_set_max_draft(plain, 0) == RQ_OK);
+        CHECK(rq_session_set_max_draft(drafting, 1 + variant % 3) == RQ_OK);
+        /* the sampler leaves probabilities in the buffer, so only greedy logits are compared */
+        for (int pass = 0; pass < 3; pass++) {
+            Trace *trace = pass == 0 ? &expected : &actual;
+            rq_session *session = pass == 0 ? plain : drafting;
+            const char *text;
+            size_t size;
+            int token;
+            memset(trace, 0, sizeof(*trace));
+            if (pass == 2) {
+                likely[length] = '\0';
+                /* the reply itself, damaged in one place so that predictions also fail */
+                if (length > 6) likely[length / 2] = 'q';
+                CHECK(rq_session_set_draft_text(session, likely, length) == RQ_OK);
+            }
+            CHECK(start(session, prompt) == RQ_OK);
+            prefill(session, 4);
+            while (trace->count < MAX_STEPS &&
+                   rq_session_next(session, &token, &text, &size) == RQ_OK) {
+                const float *logits;
+                size_t count;
+                if (temperature == 0.0f && rq_session_logits(session, &logits, &count) == RQ_OK)
+                    memcpy(trace->logits[trace->count], logits, sizeof(trace->logits[0]));
+                trace->tokens[trace->count++] = token;
+                if (pass == 0) {
+                    memcpy(likely + length, text, strlen(text));
+                    length += strlen(text);
+                }
+            }
+            if (pass == 0) {
+                CHECK(drafted(session) == 0 && trace->count > 0);
+            } else {
+                CHECK(same(trace, &expected));
+                correct += drafted(session);
+            }
+        }
+
+        /* stopping among predictions leaves the state of what was accepted */
+        for (int stop = 1; stop < 8; stop++) {
+            const char *text;
+            size_t size;
+            int token;
+            char next[2] = {(char)('a' + stop), '\0'};
+            CHECK(start(drafting, prompt) == RQ_OK);
+            prefill(drafting, 4);
+            for (int i = 0; i < stop; i++)
+                (void)rq_session_next(drafting, &token, &text, &size);
+            if (stop % 2) CHECK(rq_session_cancel(drafting) == RQ_OK);
+            memset(&expected, 0, sizeof(expected));
+            memset(&actual, 0, sizeof(actual));
+            {
+                /* continues the same text, so that everything so far is reused */
+                rq_message messages[4];
+                messages[0] = message(RQ_ROLE_SYSTEM, "q");
+                messages[1] = message(RQ_ROLE_USER, prompt);
+                messages[2] = message(RQ_ROLE_ASSISTANT, "ll");
+                messages[3] = message(RQ_ROLE_USER, next);
+                CHECK(rq_session_start_chat(drafting, messages, stop % 3 ? 2 : 4, 8) == RQ_OK);
+                prefill(drafting, 4);
+                CHECK(rq_session_reset(plain) == RQ_OK);
+                CHECK(rq_session_start_chat(plain, messages, stop % 3 ? 2 : 4, 8) == RQ_OK);
+                prefill(plain, 1);
+            }
+            while (temperature == 0.0f && step(drafting, &actual)) {}
+            while (temperature == 0.0f && step(plain, &expected)) {}
+            CHECK(same(&actual, &expected));
+        }
+        rq_session_destroy(plain);
+        rq_session_destroy(drafting);
+    }
+
+    CHECK(correct > 100);
+
+    /* replies that fill the context exactly */
+    for (uint64_t seed = 0, full = 0; full < 8 && seed < 400;) {
+        static int tokens[4][FIXTURE_SEQ];
+        static char reply[FIXTURE_SEQ * 8];
+        size_t counts[4] = {0}, length = 0, prompt_length;
+        CHECK(rq_model_count_tokens(model, "xyxy", 4, NULL, 0, RQ_PROMPT_RAW, &prompt_length) == RQ_OK);
+        for (int pass = 0; pass < 4; pass++) {
+            rq_session *session = NULL;
+            const char *text;
+            size_t size;
+            int token;
+            if (pass == 0) seed++;
+            CHECK(rq_session_create(model, seed, 1.0f, 1.0f, &session) == RQ_OK);
+            if (!session) return;
+            CHECK(rq_session_set_max_draft(session, pass) == RQ_OK);
+            CHECK(rq_session_set_draft_text(session, reply, length) == RQ_OK);
+            CHECK(rq_session_start(session, "xyxy", 4, NULL, 0, RQ_PROMPT_RAW,
+                                   FIXTURE_SEQ - prompt_length) == RQ_OK);
+            prefill(session, 4);
+            while (rq_session_next(session, &token, &text, &size) == RQ_OK) {
+                tokens[pass][counts[pass]++] = token;
+                if (pass == 0) {
+                    memcpy(reply + length, text, strlen(text));
+                    length += strlen(text);
+                }
+            }
+            if (pass == 0) { /* more to predict than there is room for */
+                memcpy(reply + length, "abcdef", 6);
+                length += 6;
+            }
+            correct += drafted(session);
+            rq_session_destroy(session);
+            if (counts[0] < FIXTURE_SEQ - prompt_length) break; /* it ended by itself */
+            full += pass == 3;
+        }
+        for (int pass = 1; pass < 4 && counts[0] == FIXTURE_SEQ - prompt_length; pass++)
+            CHECK(counts[pass] == counts[0] && memcmp(tokens[0], tokens[pass], sizeof(tokens[0])) == 0);
+    }
+    CHECK(correct > 1000);
+}
+
+static void test_draft_arguments(rq_session *session) {
+    CHECK(rq_session_set_max_draft(NULL, 1) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_session_set_max_draft(session, 4) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_session_set_max_draft(session, -1) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_session_set_draft_text(session, NULL, 1) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_session_set_draft_text(session, "a\0b", 3) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_session_set_draft_text(session, NULL, 0) == RQ_OK);
+}
+
 static void test_inference(int version) {
     static Trace a, b, other;
     rq_model *model = NULL;
     rq_session *first = NULL, *second = NULL;
     rq_model_info info = {sizeof(info), 0, 0, 0, 0, 0, 0, 0};
-    rq_progress progress = {sizeof(progress), 0, 0, 0, 0};
+    rq_progress progress = {sizeof(progress), 0, 0, 0, 0, 0};
     size_t processed, count;
     const float *logits;
     const char *text;
@@ -343,6 +487,8 @@ static void test_inference(int version) {
     test_chat(model, first);
     test_reuse(model, first, second, version);
     test_reply_lead();
+    test_drafts(model, version);
+    test_draft_arguments(first);
     CHECK(rq_session_destroy(first) == RQ_OK);
     CHECK(rq_session_destroy(second) == RQ_OK);
 

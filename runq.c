@@ -214,6 +214,7 @@ typedef struct {
     float *linear_a;
     float *linear_conv_state;
     float *linear_recurrent_state;
+    float *linear_kept; // both states after each token but the last, see forward_cpu()
     float *rope_cos;
     float *rope_sin;
     float attention_scale;
@@ -271,8 +272,20 @@ static int max_int(int a, int b) {
     return a > b ? a : b;
 }
 
+static void recurrent_sizes(const Config *p, size_t *conv_values, size_t *recurrent_values) {
+    size_t value_dim = (size_t)p->linear_n_value_heads * (size_t)p->linear_value_head_dim;
+    size_t conv_dim = 2 * (size_t)p->linear_n_key_heads * (size_t)p->linear_key_head_dim + value_dim;
+    int hybrid = p->version == 2;
+    *conv_values = hybrid ? (size_t)p->n_linear_layers * conv_dim
+        * (size_t)(p->linear_conv_kernel_dim - 1) : 0;
+    *recurrent_values = hybrid ? (size_t)p->n_linear_layers * value_dim
+        * (size_t)p->linear_key_head_dim : 0;
+}
+
 // tokens that forward_cpu() can process together
 #define MAX_BATCH 8
+// predicted tokens that can be evaluated together with the last one
+#define MAX_DRAFT 3
 
 // Allocates the per-session buffers, or only adds up their size when `s` is NULL.
 static uint64_t layout_run_state(RunState *s, const Config *p) {
@@ -302,7 +315,7 @@ static uint64_t layout_run_state(RunState *s, const Config *p) {
     STATE_BUFFER(q, (uint64_t)MAX_BATCH * (p->version == 2 ? all_heads_dim * 2 : all_heads_dim));
     STATE_BUFFER(k_full, (uint64_t)MAX_BATCH * (kv_dim));
     STATE_BUFFER(att, (uint64_t)p->n_heads * p->seq_len);
-    STATE_BUFFER(logits, p->vocab_size);
+    STATE_BUFFER(logits, (uint64_t)(MAX_DRAFT + 1) * p->vocab_size);
     int cache_layers = p->version == 2 ? p->n_full_layers : p->n_layers;
     STATE_BUFFER(key_cache, cache_layers * (uint64_t)p->seq_len * kv_dim);
     STATE_BUFFER(value_cache, cache_layers * (uint64_t)p->seq_len * kv_dim);
@@ -319,6 +332,9 @@ static uint64_t layout_run_state(RunState *s, const Config *p) {
             p->n_linear_layers * (uint64_t)linear_conv_dim * (p->linear_conv_kernel_dim - 1));
         STATE_BUFFER(linear_recurrent_state,
             p->n_linear_layers * (uint64_t)linear_heads * p->linear_key_head_dim * p->linear_value_head_dim);
+        size_t conv, recurrent;
+        recurrent_sizes(p, &conv, &recurrent);
+        STATE_BUFFER(linear_kept, (uint64_t)MAX_DRAFT * (conv + recurrent));
     }
     #undef STATE_BUFFER
     return total;
@@ -337,7 +353,7 @@ static int malloc_run_state(RunState* s, Config *p) {
         !s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s ||
         !s->rope_cos || !s->rope_sin ||
         (p->version == 2 && (!s->q_gate || !s->linear_qkv || !s->linear_z ||
-        !s->linear_b || !s->linear_a || !s->linear_conv_state || !s->linear_recurrent_state))) {
+        !s->linear_b || !s->linear_a || !s->linear_conv_state || !s->linear_recurrent_state || !s->linear_kept))) {
         free_run_state(s);
         memset(s, 0, sizeof(*s));
         return 0;
@@ -378,6 +394,7 @@ static void free_run_state(RunState* s) {
     free(s->linear_a);
     free(s->linear_conv_state);
     free(s->linear_recurrent_state);
+    free(s->linear_kept);
     free(s->rope_cos);
     free(s->rope_sin);
 }
@@ -410,7 +427,9 @@ static void dequantize(QuantizedTensor *qx, float *x, int n, int group_size) {
 #endif
 
 static void quantize(QuantizedTensor *qx, float *x, int n, int group_size) {
-    for (int group = 0; group < n / group_size; group++) {
+    int group;
+    #pragma omp parallel for if(n >= 1024) schedule(static)
+    for (group = 0; group < n / group_size; group++) {
         // find the max absolute value in the current group
         float wmax = 0;
         for (int i = 0; i < group_size; i++) {
@@ -904,42 +923,58 @@ static inline float matmul_row(
     return val;
 }
 
-// One row times several inputs. The results equal matmul_row() exactly, but the weights are
-// loaded once for up to four inputs.
-static inline void matmul_row_inputs(
-    QuantizedTensor *x, int count, QuantizedTensor *w, int n, int row, int group_size, float *out
-) {
-    int t = 0;
-    #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-    if (group_size % 16 == 0) {
-        size_t in = (size_t)row * n;
-        for (; t + 4 <= count; t += 4) {
-            float values[4] = {0};
-            for (int j = 0; j <= n - group_size; j += group_size) {
-                int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
-                const int8_t *weights = w->q + in + j;
-                for (int k = 0; k < group_size; k += 16) {
-                    int8x16_t w8 = vld1q_s8(weights + k);
-                    s0 = vdotq_s32(s0, vld1q_s8(x[t].q + j + k), w8);
-                    s1 = vdotq_s32(s1, vld1q_s8(x[t + 1].q + j + k), w8);
-                    s2 = vdotq_s32(s2, vld1q_s8(x[t + 2].q + j + k), w8);
-                    s3 = vdotq_s32(s3, vld1q_s8(x[t + 3].q + j + k), w8);
-                }
-                float scale = w->s[(in + j) / group_size];
-                int group = j / group_size;
-                values[0] += ((float) vaddvq_s32(s0)) * scale * x[t].s[group];
-                values[1] += ((float) vaddvq_s32(s1)) * scale * x[t + 1].s[group];
-                values[2] += ((float) vaddvq_s32(s2)) * scale * x[t + 2].s[group];
-                values[3] += ((float) vaddvq_s32(s3)) * scale * x[t + 3].s[group];
-            }
-            for (int i = 0; i < 4; i++)
-                out[t + i] = values[i];
-        }
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#define FAST_MATMUL
+// Interleaved scales of the inputs, see matmul_four_inputs(). Wider matrices use matmul_row().
+#define MAX_GROUPS 512
+typedef float InputScales[MAX_BATCH / 4][MAX_GROUPS][4];
+
+static inline float32x4_t dot_four(const int8_t *const a[4], const int8_t *b, int from, int to) {
+    int32x4_t s0 = vdupq_n_s32(0), s1 = s0, s2 = s0, s3 = s0;
+    for (int k = from; k < to; k += 16) {
+        int8x16_t common = vld1q_s8(b + k);
+        s0 = vdotq_s32(s0, vld1q_s8(a[0] + k), common);
+        s1 = vdotq_s32(s1, vld1q_s8(a[1] + k), common);
+        s2 = vdotq_s32(s2, vld1q_s8(a[2] + k), common);
+        s3 = vdotq_s32(s3, vld1q_s8(a[3] + k), common);
     }
-    #endif
-    for (; t < count; t++)
-        out[t] = matmul_row(&x[t], w, n, row, group_size);
+    return vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3)));
 }
+
+// In both functions the scale of the row is applied first and the last multiplication is
+// fused with the addition, which is what compilers make of matmul_row().
+static inline void matmul_four_inputs(
+    const int8_t *const inputs[4], float input_scales[][4],
+    const int8_t *row, const float *row_scales, int n, int group_size, float *out
+) {
+    float32x4_t values = vdupq_n_f32(0.0f);
+    for (int group = 0, j = 0; j < n; group++, j += group_size) {
+        float32x4_t sums = dot_four(inputs, row, j, j + group_size);
+        values = vfmaq_f32(values, vmulq_n_f32(sums, row_scales[group]), vld1q_f32(input_scales[group]));
+    }
+    vst1q_f32(out, values);
+}
+
+static inline void matmul_four_rows(
+    const QuantizedTensor *x, const QuantizedTensor *w, int n, int row, int group_size, float *out
+) {
+    const int8_t *rows[4];
+    const float *scales[4];
+    for (int i = 0; i < 4; i++) {
+        rows[i] = w->q + (size_t)(row + i) * n;
+        scales[i] = w->s + (size_t)(row + i) * n / group_size;
+    }
+    float32x4_t values = vdupq_n_f32(0.0f);
+    for (int group = 0, j = 0; j < n; group++, j += group_size) {
+        float32x4_t row_scales = {
+            scales[0][group], scales[1][group], scales[2][group], scales[3][group]
+        };
+        float32x4_t sums = dot_four(rows, x->q, j, j + group_size);
+        values = vfmaq_n_f32(values, vmulq_f32(sums, row_scales), x->s[group]);
+    }
+    vst1q_f32(out, values);
+}
+#endif
 
 static inline float dot_f32(const float *a, const float *b, int n) {
     #if defined(__AVX2__) || defined(_M_AVX2)
@@ -1004,7 +1039,7 @@ static inline void weighted_sum_f32(float *out, const float *v, float weight, in
 }
 
 // Multiplies `count` inputs with several matrices of the same width. outputs[m][t] receives
-// matrix m times input t.
+// matrix m times input t. The results do not depend on how many inputs come together.
 static void matmul_batch(
     QuantizedTensor *x, int count, int n, int matrices,
     float ***outputs, QuantizedTensor **weights, const int *dimensions, int group_size
@@ -1013,16 +1048,48 @@ static void matmul_batch(
     for (int m = 0; m < matrices; m++)
         rows = max_int(rows, dimensions[m]);
 
-    int row;
-    #pragma omp parallel for if(rows >= 256) schedule(static)
-    for (row = 0; row < rows; row++) {
-        for (int m = 0; m < matrices; m++) {
-            if (row >= dimensions[m])
+    #ifdef FAST_MATMUL
+    int groups = n / group_size;
+    int fast = group_size % 16 == 0 && n % group_size == 0 && groups <= MAX_GROUPS;
+    const int8_t *inputs[MAX_BATCH];
+    InputScales scales;
+    if (fast) {
+        // with fewer inputs the last one is repeated, which costs almost nothing
+        for (int t = 0; t < (count + 3) / 4 * 4; t++) {
+            const QuantizedTensor *input = &x[t < count ? t : count - 1];
+            inputs[t] = input->q;
+            for (int group = 0; group < groups; group++)
+                scales[t / 4][group][t % 4] = input->s[group];
+        }
+    }
+    #endif
+
+    #pragma omp parallel if(rows >= 256)
+    for (int m = 0; m < matrices; m++) {
+        QuantizedTensor *w = weights[m];
+        int block;
+        #pragma omp for schedule(static) nowait
+        for (block = 0; block < (dimensions[m] + 3) / 4; block++) {
+            int first = 4 * block, end = first + 4 < dimensions[m] ? first + 4 : dimensions[m];
+            #ifdef FAST_MATMUL
+            if (fast && count == 1 && end - first == 4) {
+                matmul_four_rows(x, w, n, first, group_size, outputs[m][0] + first);
                 continue;
-            float values[MAX_BATCH];
-            matmul_row_inputs(x, count, weights[m], n, row, group_size, values);
-            for (int t = 0; t < count; t++)
-                outputs[m][t][row] = values[t];
+            }
+            #endif
+            for (int row = first; row < end; row++) {
+                float values[MAX_BATCH];
+                #ifdef FAST_MATMUL
+                for (int t = 0; fast && t < count; t += 4)
+                    matmul_four_inputs(inputs + t, scales[t / 4], w->q + (size_t)row * n,
+                                       w->s + (size_t)row * n / group_size, n, group_size, values + t);
+                if (!fast)
+                #endif
+                for (int t = 0; t < count; t++)
+                    values[t] = matmul_row(&x[t], w, n, row, group_size);
+                for (int t = 0; t < count; t++)
+                    outputs[m][t][row] = values[t];
+            }
         }
     }
 }
@@ -1098,9 +1165,12 @@ static void gated_delta_step(
 // Runs `count` consecutive tokens (at most MAX_BATCH) starting at position `pos`, layer by
 // layer. Weights are then read from memory once for all of them, which is what limits the
 // speed of a single token. Recurrent state and cache are still updated in token order, and
-// the results do not depend on how a sequence is divided. Logits are for the last token.
+// the results do not depend on how a sequence is divided.
+// Computes the logits after each of the last `logits_count` tokens, which is 0, 1 or, at most
+// MAX_DRAFT + 1, `count`. In that case linear_kept receives the recurrent state after every
+// token but the last, so that evaluating the later ones can be undone.
 static float *forward_cpu(
-    Transformer *transformer, const int *tokens, int count, int pos, int compute_logits
+    Transformer *transformer, const int *tokens, int count, int pos, int logits_count
 ) {
     Config *p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
@@ -1117,6 +1187,10 @@ static float *forward_cpu(
     int value_dim = p->linear_n_value_heads * p->linear_value_head_dim;
     int key_dim = p->linear_n_key_heads * p->linear_key_head_dim;
     int conv_dim = 2 * key_dim + value_dim;
+    int keep_states = p->version == 2 && logits_count > 1;
+    size_t conv_size, recurrent_size;
+    recurrent_sizes(p, &conv_size, &recurrent_size);
+    size_t state_size = conv_size + recurrent_size;
     int x_dim = max_int(p->dim, all_heads_dim);
     int h_dim = p->version == 2 ? max_int(p->hidden_dim, value_dim) : p->hidden_dim;
     int q_dim = p->version == 2 ? all_heads_dim * 2 : all_heads_dim;
@@ -1179,7 +1253,9 @@ static float *forward_cpu(
             int kernel = p->linear_conv_kernel_dim;
             uint64_t conv_base = li * (uint64_t)conv_dim * (kernel - 1);
             QuantizedTensor *conv = w->linear_conv + li;
-            for (int c = 0; c < conv_dim; c++) {
+            int c;
+            #pragma omp parallel for schedule(static)
+            for (c = 0; c < conv_dim; c++) {
                 float *state = s->linear_conv_state + conv_base + (size_t)c * (kernel - 1);
                 int weight_offset = c * kernel;
                 for (int t = 0; t < count; t++) {
@@ -1192,6 +1268,9 @@ static float *forward_cpu(
                     memmove(state, state + 1, (kernel - 2) * sizeof(float));
                     state[kernel - 2] = qkv[t][c];
                     qkv[t][c] = silu(value);
+                    if (keep_states && t < count - 1)
+                        memcpy(s->linear_kept + (size_t)t * state_size + conv_base
+                            + (size_t)c * (kernel - 1), state, (kernel - 1) * sizeof(float));
                 }
             }
 
@@ -1216,6 +1295,10 @@ static float *forward_cpu(
                     float beta = sigmoidf_fast(b[t][h]);
                     gated_delta_step(state, query, key, value, decay, beta,
                                      p->linear_key_head_dim, p->linear_value_head_dim);
+                    if (keep_states && t < count - 1)
+                        memcpy(s->linear_kept + (size_t)t * state_size + conv_size
+                            + (state - s->linear_recurrent_state), state,
+                            (size_t)p->linear_key_head_dim * p->linear_value_head_dim * sizeof(float));
 
                     float mean_square = 0.0f;
                     for (int d = 0; d < p->linear_value_head_dim; d++)
@@ -1320,7 +1403,9 @@ static float *forward_cpu(
         // SwiGLU non-linearity
         // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
         for (int t = 0; t < count; t++) {
-            for (int i = 0; i < p->hidden_dim; i++)
+            int i;
+            #pragma omp parallel for schedule(static)
+            for (i = 0; i < p->hidden_dim; i++)
                 hb[t][i] = silu(hb[t][i]) * hb2[t][i];
             quantize(&hq[t], hb[t], p->hidden_dim, group_size);
         }
@@ -1334,13 +1419,17 @@ static float *forward_cpu(
                 x[t][i] += xb[t][i];
     }
 
-    if (!compute_logits)
+    if (logits_count == 0)
         return NULL;
 
-    float *last = x[count - 1];
-    rmsnorm(last, last, w->rms_final_weight, p->dim, norm_eps, p->zero_centered_norm);
-    quantize(&xq[0], last, p->dim, group_size);
-    matmul(&s->logits, xq, 1, w->wcls, p->dim, p->vocab_size, group_size);
+    float *logits[MAX_BATCH];
+    for (int i = 0; i < logits_count; i++) {
+        float *last = x[count - logits_count + i];
+        rmsnorm(last, last, w->rms_final_weight, p->dim, norm_eps, p->zero_centered_norm);
+        quantize(&xq[i], last, p->dim, group_size);
+        logits[i] = s->logits + (size_t)i * p->vocab_size;
+    }
+    matmul(logits, xq, logits_count, w->wcls, p->dim, p->vocab_size, group_size);
     return s->logits;
 }
 
@@ -1952,6 +2041,16 @@ typedef struct {
     float *state;  // convolution state, then recurrent state
 } Snapshot;
 
+// Predictions pay off only if evaluating several tokens takes little longer than one, which
+// needs the fast kernels and enough threads to be limited by memory instead of arithmetic.
+static int default_draft(void) {
+    #if defined(FAST_MATMUL) && defined(_OPENMP)
+    return omp_get_max_threads() >= 4 ? MAX_DRAFT : 0;
+    #else
+    return 0;
+    #endif
+}
+
 struct rq_session {
     rq_model *model;
     Transformer transformer;
@@ -1969,7 +2068,16 @@ struct rq_session {
     size_t max_new_tokens;
     size_t generated_tokens;
     int next_input_token;
+    // The latest evaluation covered `batch_count` tokens, the last ones of `position`. All but
+    // the first were predictions. `batch_row` is the one whose logits are current.
+    int batch_count;
+    int batch_row;
+    int kept_used;          // linear_kept has been written since the last reset
     int logits_ready;
+    int max_draft;          // -1 for the default
+    int *draft_text;        // tokens that replies are likely to contain
+    size_t draft_text_count;
+    size_t drafted_tokens;
     int started;
     int finished;
     rq_status terminal_status;
@@ -2329,16 +2437,6 @@ char *build_summary_prompt(const char *text) {
 }
 #endif
 
-static void recurrent_sizes(const Config *p, size_t *conv_values, size_t *recurrent_values) {
-    size_t value_dim = (size_t)p->linear_n_value_heads * (size_t)p->linear_value_head_dim;
-    size_t conv_dim = 2 * (size_t)p->linear_n_key_heads * (size_t)p->linear_key_head_dim + value_dim;
-    int hybrid = p->version == 2;
-    *conv_values = hybrid ? (size_t)p->n_linear_layers * conv_dim
-        * (size_t)(p->linear_conv_kernel_dim - 1) : 0;
-    *recurrent_values = hybrid ? (size_t)p->n_linear_layers * value_dim
-        * (size_t)p->linear_key_head_dim : 0;
-}
-
 static void save_snapshot(rq_session *session, int which) {
     RunState *s = &session->transformer.state;
     Snapshot *snapshot = &session->snapshots[which];
@@ -2390,7 +2488,7 @@ static void reuse_prefix(rq_session *session) {
 // Everything else in RunState is scratch that forward() overwrites before reading, or the
 // constant rotary tables; forward() clears the recurrent state at position 0. Only the used
 // cache rows are cleared, so untouched pages of a large context stay unmapped.
-static void clear_run_state(RunState *s, const Config *p, size_t used_positions) {
+static void clear_run_state(RunState *s, const Config *p, size_t used_positions, int used_kept) {
     size_t kv_dim = (size_t)p->n_kv_heads * (size_t)p->head_dim;
     size_t conv, recurrent;
     int cache_layers = p->version == 2 ? p->n_full_layers : p->n_layers;
@@ -2399,12 +2497,14 @@ static void clear_run_state(RunState *s, const Config *p, size_t used_positions)
         memset(s->key_cache + offset, 0, used_positions * kv_dim * sizeof(float));
         memset(s->value_cache + offset, 0, used_positions * kv_dim * sizeof(float));
     }
-    memset(s->logits, 0, (size_t)p->vocab_size * sizeof(float));
+    memset(s->logits, 0, (size_t)(MAX_DRAFT + 1) * p->vocab_size * sizeof(float));
     recurrent_sizes(p, &conv, &recurrent);
     if (conv)
         memset(s->linear_conv_state, 0, conv * sizeof(float));
     if (recurrent)
         memset(s->linear_recurrent_state, 0, recurrent * sizeof(float));
+    if (used_kept && conv + recurrent)
+        memset(s->linear_kept, 0, (size_t)MAX_DRAFT * (conv + recurrent) * sizeof(float));
 }
 
 rq_status rq_model_open(
@@ -2478,6 +2578,7 @@ rq_status rq_model_get_info(const rq_model *model, rq_model_info *info) {
 static void free_session(rq_session *session) {
     free(session->prompt_tokens);
     free(session->evaluated);
+    free(session->draft_text);
     for (int i = 0; i < SNAPSHOTS; i++)
         free(session->snapshots[i].state);
     free_sampler(&session->sampler);
@@ -2517,6 +2618,7 @@ rq_status rq_session_create(
                   temperature, top_p, session->seed);
     size_t conv, recurrent;
     recurrent_sizes(&session->transformer.config, &conv, &recurrent);
+    session->max_draft = -1;
     session->evaluated = malloc((size_t)model->transformer.config.seq_len * sizeof(int));
     int ok = session->sampler.probindex && session->evaluated;
     for (int i = 0; ok && conv + recurrent > 0 && i < SNAPSHOTS; i++) {
@@ -2533,8 +2635,29 @@ rq_status rq_session_create(
     return RQ_OK;
 }
 
+// Undoes the evaluation of predictions that came after the current row.
+static void drop_predictions(rq_session *session) {
+    int extra = session->batch_count - 1 - session->batch_row;
+    if (extra <= 0)
+        return;
+    session->position -= (size_t)extra;
+    session->batch_count -= extra;
+    if (session->transformer.config.version == 2) {
+        RunState *s = &session->transformer.state;
+        size_t conv, recurrent;
+        recurrent_sizes(&session->transformer.config, &conv, &recurrent);
+        const float *kept = s->linear_kept + (size_t)session->batch_row * (conv + recurrent);
+        memcpy(s->linear_conv_state, kept, conv * sizeof(float));
+        memcpy(s->linear_recurrent_state, kept + conv, recurrent * sizeof(float));
+    }
+}
+
 // Ends the current prompt, keeping the evaluated tokens for reuse_prefix().
 static void end_prompt(rq_session *session) {
+    drop_predictions(session);
+    session->batch_count = 0;
+    session->batch_row = 0;
+    session->drafted_tokens = 0;
     free(session->prompt_tokens);
     session->prompt_tokens = NULL;
     session->prompt_token_count = 0;
@@ -2557,7 +2680,10 @@ rq_status rq_session_reset(rq_session *session) {
         return RQ_INVALID_ARGUMENT;
     size_t conv, recurrent;
     recurrent_sizes(&session->transformer.config, &conv, &recurrent);
-    clear_run_state(&session->transformer.state, &session->transformer.config, session->used_positions);
+    drop_predictions(session);
+    clear_run_state(&session->transformer.state, &session->transformer.config,
+                    session->used_positions, session->kept_used);
+    session->kept_used = 0;
     for (int i = 0; i < SNAPSHOTS; i++) {
         if (session->snapshots[i].state)
             memset(session->snapshots[i].state, 0, (conv + recurrent) * sizeof(float));
@@ -2718,6 +2844,13 @@ rq_status rq_session_start(
     return status == RQ_OK ? start_tokens(session, tokens, token_count, 0, max_new_tokens) : status;
 }
 
+rq_status rq_session_set_max_draft(rq_session *session, int max_draft) {
+    if (!session || max_draft < 0 || max_draft > MAX_DRAFT)
+        return RQ_INVALID_ARGUMENT;
+    session->max_draft = max_draft;
+    return RQ_OK;
+}
+
 typedef struct {
     Tokenizer *tokenizer;
     int *tokens;
@@ -2759,6 +2892,34 @@ static void chat_content(ChatEncoder *encoder, const rq_message *message) {
     }
     encoder->ok = encoder->ok && append_text(encoder->tokenizer, text, plain, 0,
         encoder->tokens, encoder->capacity, &encoder->count);
+}
+
+rq_status rq_session_set_draft_text(rq_session *session, const char *text, size_t length) {
+    if (!session || (length > 0 && !text) || length > INT_MAX / 2 ||
+        (length > 0 && memchr(text, '\0', length)))
+        return RQ_INVALID_ARGUMENT;
+    int *tokens = NULL;
+    int count = 0;
+    if (length > 0) {
+        rq_message reply = {RQ_ROLE_ASSISTANT, text, length};
+        ChatEncoder encoder = {
+            &session->model->tokenizer, malloc((length + 1) * sizeof(int)), (int)length + 1, 0, 1
+        };
+        if (!encoder.tokens)
+            return RQ_OUT_OF_MEMORY;
+        chat_content(&encoder, &reply);
+        if (!encoder.ok || !merge_tokens(encoder.tokenizer, encoder.tokens, &encoder.count)) {
+            rq_status status = encoder.ok ? RQ_OUT_OF_MEMORY : RQ_FORMAT_ERROR;
+            free(encoder.tokens);
+            return status;
+        }
+        tokens = encoder.tokens;
+        count = encoder.count;
+    }
+    free(session->draft_text);
+    session->draft_text = tokens;
+    session->draft_text_count = (size_t)count;
+    return RQ_OK;
 }
 
 // Encodes a conversation with the exported templates. Those only cover one user turn, so
@@ -2901,6 +3062,7 @@ rq_status rq_session_get_progress(const rq_session *session, rq_progress *progre
     progress->prefilled_tokens = session->prefill_position;
     progress->generated_tokens = session->generated_tokens;
     progress->reused_tokens = session->reused_tokens;
+    progress->drafted_tokens = session->drafted_tokens;
     return RQ_OK;
 }
 
@@ -2915,18 +3077,76 @@ rq_status rq_session_logits(const rq_session *session, const float **logits, siz
     if (!session->started || session->prefill_position != session->prompt_token_count ||
         (!session->logits_ready && session->temperature != 0.0f))
         return RQ_INVALID_STATE;
-    *logits = session->transformer.state.logits;
+    *logits = session->transformer.state.logits
+        + (size_t)session->batch_row * session->transformer.config.vocab_size;
     *count = (size_t)session->transformer.config.vocab_size;
     return RQ_OK;
 }
 
 // Feeds consecutive tokens to the model and remembers them.
-static void evaluate(rq_session *session, const int *tokens, int count, int compute_logits) {
-    forward_cpu(&session->transformer, tokens, count, (int)session->position, compute_logits);
+static void evaluate(rq_session *session, const int *tokens, int count, int logits_count) {
+    forward_cpu(&session->transformer, tokens, count, (int)session->position, logits_count);
     memcpy(session->evaluated + session->position, tokens, (size_t)count * sizeof(int));
+    session->batch_count = logits_count;
+    session->batch_row = 0;
+    session->kept_used |= logits_count > 1;
     session->position += (size_t)count;
     if (session->position > session->used_positions)
         session->used_positions = session->position;
+}
+
+// Finds where the end of `text` (`count` tokens) occurred before in `source`, and returns the
+// index of the token that followed. `*matched` is the length of the match to improve on.
+static int find_continuation(
+    const int *text, int count, const int *source, int source_count, int *matched
+) {
+    enum { LONGEST = 8 };
+    int found = -1;
+    for (int next = source_count - 1; next > 0 && *matched < LONGEST; next--) {
+        int length = 0;
+        while (length < LONGEST && length < next && length < count &&
+               source[next - 1 - length] == text[count - 1 - length])
+            length++;
+        if (length > *matched) {
+            *matched = length;
+            found = next;
+        }
+    }
+    return found;
+}
+
+// Fills batch[1..] with a prediction of what follows batch[0], the last sampled token, and
+// returns the number of tokens in the batch.
+static int predict(rq_session *session, int batch[MAX_DRAFT + 1]) {
+    int position = (int)session->position, matched = 0, count = 1;
+    size_t limit = (size_t)(session->max_draft < 0 ? default_draft() : session->max_draft);
+    // later tokens have no use; as the reply budget fits into the context, neither do they
+    // reach beyond its end
+    size_t replies = session->max_new_tokens - session->generated_tokens - 1;
+    batch[0] = session->next_input_token;
+    if (limit > replies)
+        limit = replies;
+    if (limit == 0)
+        return 1;
+    // the text ends with a token that has not been evaluated yet; its slot is free
+    session->evaluated[position] = batch[0];
+    // the conversation must match better than the text that the host named
+    const int *source = session->draft_text;
+    int source_count = (int)session->draft_text_count;
+    int next = find_continuation(session->evaluated, position + 1, source, source_count, &matched);
+    int other = find_continuation(session->evaluated, position + 1, session->evaluated,
+                                  position + 1, &matched);
+    if (other >= 0) {
+        next = other;
+        source = session->evaluated;
+        source_count = position + 1;
+    }
+    // a single matching token is weak evidence, but one more token costs next to nothing
+    if (matched == 1)
+        limit = 1;
+    while (next >= 0 && next < source_count && count <= (int)limit)
+        batch[count++] = source[next++];
+    return count;
 }
 
 rq_status rq_session_prefill(
@@ -3015,13 +3235,24 @@ rq_status rq_session_next(
         session->terminal_status = RQ_DONE;
         return RQ_DONE;
     }
+    if (!session->logits_ready && session->batch_row + 1 < session->batch_count &&
+        session->evaluated[session->position - (size_t)(session->batch_count - 1 - session->batch_row)]
+            == session->next_input_token) {
+        // predicted correctly: its logits have been computed already
+        session->batch_row++;
+        session->drafted_tokens++;
+        session->logits_ready = 1;
+    }
     if (!session->logits_ready) {
+        int batch[MAX_DRAFT + 1];
+        drop_predictions(session);
         if (session->position >= (size_t)session->transformer.config.seq_len) {
             session->finished = 1;
             session->terminal_status = RQ_DONE;
             return RQ_DONE;
         }
-        evaluate(session, &session->next_input_token, 1, 1);
+        int count = predict(session, batch);
+        evaluate(session, batch, count, count);
         if (cancel_flag_get(&session->cancel_requested)) {
             session->finished = 1;
             session->terminal_status = RQ_CANCELLED;
@@ -3029,7 +3260,8 @@ rq_status rq_session_next(
         }
         session->logits_ready = 1;
     }
-    int next = sample(&session->sampler, session->transformer.state.logits);
+    int next = sample(&session->sampler, session->transformer.state.logits
+        + (size_t)session->batch_row * session->transformer.config.vocab_size);
     if (cancel_flag_get(&session->cancel_requested)) {
         session->finished = 1;
         session->terminal_status = RQ_CANCELLED;

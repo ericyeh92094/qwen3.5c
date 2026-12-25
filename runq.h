@@ -63,6 +63,7 @@ typedef struct rq_progress {
     size_t prefilled_tokens;
     size_t generated_tokens;
     size_t reused_tokens; /* of the prompt, taken over from earlier work; part of prefilled_tokens */
+    size_t drafted_tokens; /* generated tokens that were predicted correctly */
 } rq_progress;
 
 /* Model and session calls belong to one owner thread, except rq_session_cancel.
@@ -131,6 +132,14 @@ rq_status rq_session_next(
     const char **token_text,
     size_t *token_text_length
 );
+/* While generating, up to max_draft tokens (0 to 3) that are likely to follow are evaluated
+ * together with the last one and dropped if the model chooses otherwise. This changes the
+ * speed but never the result. The default is 3 with at least 4 OpenMP threads and the ARM dot
+ * product instructions, where four tokens take little longer than one, and 0 otherwise. */
+rq_status rq_session_set_max_draft(rq_session *session, int max_draft);
+/* Predictions come from the conversation and from this text, for example the calls that a
+ * model may write. It replaces the previous one and is copied; length 0 removes it. */
+rq_status rq_session_set_draft_text(rq_session *session, const char *text, size_t length);
 /* Starts a conversation: an optional system message, then alternating user and assistant
  * messages ending with a user message. After an assistant message there may be a tool result
  * instead of a user message. Message content is plain text; unlike
