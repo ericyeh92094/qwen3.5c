@@ -70,9 +70,66 @@ static void test_float_kernels(void) {
     }
 }
 
+// Merges by rescanning every pair, which defines the order merge_tokens() must reproduce.
+static void merge_by_scanning(Tokenizer *t, int *tokens, int *n) {
+    for (;;) {
+        int best = -1, best_id = -1;
+        for (int i = 0; i + 1 < *n; i++) {
+            char pair[64];
+            snprintf(pair, sizeof(pair), "%s%s", t->vocab[tokens[i]], t->vocab[tokens[i + 1]]);
+            int id = token_lookup(t, pair);
+            if (id != -1 && t->merge_scores[id] > UNMERGED_SCORE &&
+                (best < 0 || t->merge_scores[id] > t->merge_scores[best_id])) {
+                best = i;
+                best_id = id;
+            }
+        }
+        if (best < 0)
+            return;
+        tokens[best] = best_id;
+        memmove(tokens + best + 1, tokens + best + 2, (size_t)(*n - best - 2) * sizeof(int));
+        (*n)--;
+    }
+}
+
+static void test_token_merging(void) {
+    // equal scores for "aa" and "ba" check the leftmost rule; "<b>" must never be merged
+    static char *vocab[] = {"a", "b", "<", ">", "aa", "ab", "ba", "aab", "aaaa", "<b", "abab", "<b>"};
+    static float scores[] = {-1e6f, -1e6f, -1e6f, -1e6f, -2, -3, -2, -1, -4, -5, -0.5f, -1e6f};
+    enum { VOCAB = 12, INDEX = 32, LENGTH = 200 };
+    int index[INDEX], fast[LENGTH], slow[LENGTH];
+    Tokenizer t = {.vocab = vocab, .merge_scores = scores, .token_index = index,
+                   .token_index_capacity = INDEX, .vocab_size = VOCAB, .max_token_length = 4};
+    for (int i = 0; i < INDEX; i++)
+        index[i] = -1;
+    for (int id = 0; id < VOCAB; id++) {
+        size_t slot = token_hash(vocab[id]) & (INDEX - 1);
+        while (index[slot] >= 0)
+            slot = (slot + 1) & (INDEX - 1);
+        index[slot] = id;
+    }
+    unsigned int random = 1;
+    for (int round = 0; round < 2000; round++) {
+        int length = round % (LENGTH + 1), fast_count = length, slow_count = length;
+        for (int i = 0; i < length; i++) {
+            random = random * 1103515245u + 12345u;
+            int pick = (int)(random >> 16) % 10;
+            fast[i] = slow[i] = pick < 5 ? 0 : pick < 8 ? 1 : pick - 6;
+        }
+        int ok = merge_tokens(&t, fast, &fast_count);
+        merge_by_scanning(&t, slow, &slow_count);
+        if (!ok || fast_count != slow_count ||
+            memcmp(fast, slow, (size_t)slow_count * sizeof(int)) != 0) {
+            fprintf(stderr, "token merging differs for length %d\n", length);
+            exit(EXIT_FAILURE);
+        }
+    }
+}
+
 int main(void) {
+    test_token_merging();
     test_quantized_matmul();
     test_float_kernels();
-    puts("CPU kernel tests passed");
+    puts("CPU kernel and tokenizer tests passed");
     return EXIT_SUCCESS;
 }

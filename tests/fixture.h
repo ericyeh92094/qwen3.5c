@@ -15,7 +15,7 @@ enum {
     FIXTURE_KV_HEADS = 1,
     FIXTURE_HEAD_DIM = 32, /* heads * head_dim != dim, as in released Qwen3/Qwen3.5 models */
     FIXTURE_VOCAB = 300,
-    FIXTURE_TOKENS = 260,  /* fewer than FIXTURE_VOCAB: exported vocabularies are padded */
+    FIXTURE_TOKENS = 261,  /* fewer than FIXTURE_VOCAB: exported vocabularies are padded */
     FIXTURE_SEQ = 64,
     FIXTURE_GROUP = 16,
     FIXTURE_EOS = 257,
@@ -26,6 +26,10 @@ enum {
     FIXTURE_CONV_KERNEL = 4,
     FIXTURE_MASK = 0xA
 };
+
+#define FIXTURE_SYSTEM "<|im_start|>S\n%s<|im_end|>\n"
+#define FIXTURE_USER "<|im_start|>U\n%s<|im_end|>\n"
+#define FIXTURE_REPLY "<|im_start|>assistant\n"
 
 static uint32_t fixture_random(uint32_t *state) {
     *state ^= *state << 13;
@@ -68,10 +72,10 @@ static int fixture_tokenizer(const char *path) {
     FILE *f = fopen(name, "wb");
     if (!f)
         return 0;
-    const uint32_t header[3] = {5, FIXTURE_BOS, FIXTURE_EOS};
+    const uint32_t header[3] = {12, FIXTURE_BOS, FIXTURE_EOS};
     fwrite(header, sizeof(header), 1, f);
     for (int id = 0; id < FIXTURE_TOKENS; id++) {
-        static const char *const extra[] = {"he", "<eos>", "<bos>", "ll"};
+        static const char *const extra[] = {"he", "<|im_end|>", "<bos>", "ll", "<|im_start|>"};
         char byte = (char)id; /* id 0 is the NUL byte, which byte-level BPE vocabularies contain */
         const char *text = id < 256 ? &byte : extra[id - 256];
         uint32_t length = id < 256 ? 1 : (uint32_t)strlen(text);
@@ -134,10 +138,10 @@ static int fixture_checkpoint(const char *path, int version, int32_t mask) {
 
 static int fixture_write(const char *path, int version) {
     return fixture_checkpoint(path, version, FIXTURE_MASK) && fixture_tokenizer(path) &&
-        fixture_sidecar(path, ".template", "U:%s\nA:") &&
-        fixture_sidecar(path, ".template.with-system", "S:%s\nU:%s\nA:") &&
-        fixture_sidecar(path, ".template.with-thinking", "U:%s\nA:<t>") &&
-        fixture_sidecar(path, ".template.with-system-and-thinking", "S:%s\nU:%s\nA:<t>");
+        fixture_sidecar(path, ".template", FIXTURE_USER FIXTURE_REPLY) &&
+        fixture_sidecar(path, ".template.with-system", FIXTURE_SYSTEM FIXTURE_USER FIXTURE_REPLY) &&
+        fixture_sidecar(path, ".template.with-thinking", FIXTURE_USER FIXTURE_REPLY "<t>") &&
+        fixture_sidecar(path, ".template.with-system-and-thinking", FIXTURE_SYSTEM FIXTURE_USER FIXTURE_REPLY "<t>");
 }
 
 static void fixture_remove(const char *path) {

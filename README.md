@@ -68,6 +68,10 @@ token text is borrowed from the model and remains valid until it is closed.
 `rq_model_get_info` reports the mapped checkpoint size and the memory each session
 reserves, and `rq_model_count_tokens` measures a rendered prompt before it is started.
 
+`rq_session_start_chat` renders a multi-turn conversation and treats message content as
+plain text, so control tokens inside untrusted input have no effect. It resets the
+session and processes the whole conversation again; there is no prefix cache.
+
 The checkpoint must be in this engine's exported format and have the tokenizer
 and prompt-template sidecars required by the selected tokenizer mode. Build and
 run the kernel and API tests with `make test`; they use generated random-weight

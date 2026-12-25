@@ -1400,6 +1400,7 @@ typedef struct {
     unsigned int eos_token_id;
     char prompt_template[1024];
     char system_prompt_template[1024];
+    uint64_t heap_bytes;
 } Tokenizer;
 
 static uint32_t token_hash(const char *str) {
@@ -1427,13 +1428,6 @@ static int token_lookup(Tokenizer *t, const char *str) {
 }
 
 static void free_tokenizer(Tokenizer *t);
-
-static int token_buffer_size(size_t max_token_length, size_t *buffer_size) {
-    if (max_token_length > (SIZE_MAX - 3) / 2)
-        return 0;
-    *buffer_size = max_token_length * 2 + 3;
-    return 1;
-}
 
 static rq_status load_prompt_template(
     const char *checkpoint_path, char *out_template, int with_system_prompt, int enable_thinking
@@ -1570,6 +1564,12 @@ static rq_status build_tokenizer(
         t->token_index[slot] = id;
     }
 
+    // small allocations carry a header and are rounded up; 32 bytes covers common allocators
+    t->heap_bytes = (uint64_t)vocab_size * (sizeof(char *) + sizeof(float))
+        + (uint64_t)t->token_index_capacity * sizeof(int);
+    for (int id = 0; id < vocab_size; id++)
+        t->heap_bytes += (strlen(t->vocab[id]) + 1 + 8 + 31) / 32 * 32;
+
     rq_status status = load_prompt_template(
         checkpoint_path, t->prompt_template, 0, enable_thinking);
     if (status == RQ_OK)
@@ -1615,107 +1615,149 @@ static char *decode(Tokenizer *t, int token) {
 }
 #endif
 
-static int encode(Tokenizer *t, char *text, int *tokens, int token_capacity, int *n_tokens) {
-    size_t str_buffer_size;
-    if (!t || !text || !tokens || !n_tokens || token_capacity <= 0 ||
-        t->max_token_length == 0 ||
-        !token_buffer_size((size_t)t->max_token_length, &str_buffer_size))
-        return 0;
-    // encode the string text (input) into an upper-bound preallocated tokens[] array
+// export.py gives this score to every token that is not the product of a BPE merge
+#define UNMERGED_SCORE (-1e6f)
 
-    // create a temporary buffer that will store merge candidates of always two consecutive tokens
-    // *2 for concat, +1 for null terminator +2 for UTF8 (in case max_token_length is 1)
-    char *str_buffer = malloc(str_buffer_size);
-    if (!str_buffer)
-        return 0;
-    char special_token[64 + 1];
-
-    // start at 0 tokens
-    *n_tokens = 0;
-
-    // process the raw (UTF-8) byte sequence of the input string
-    for (char *c = text; *c != 0; c++) {
-        int id, found_special_token = 0;
-
-        // set the buffer to the current byte
-        str_buffer[0] = *c;
-        str_buffer[1] = 0;
-
-        // special tokens begin with < and end with >. If we find a substring beginning with <
-        // and ending with > and there's a token in the vocab for it, use that instead of parsing into
-        // shorter tokens
-        if (*c == '<') {
-          int end_of_token_pos = -1;
-          found_special_token = 0;
-          for (int k = 0; *c != 0 && k < 64; k++) {
-              if (c[k] == '>') {
-                  end_of_token_pos = k;
-                  break;
-              }
-          }
-
-          if (end_of_token_pos != -1) {
-              strncpy(special_token, c, end_of_token_pos + 1);
-              special_token[end_of_token_pos + 1] = 0;
-
-              id = token_lookup(t, special_token);
-              if (id != -1) {
-                  c += end_of_token_pos;
-                  found_special_token = 1;
-              }
-          }
-        }
-
-        // not a special token, just look up the single character
-        if (!found_special_token)
-            id = token_lookup(t, str_buffer);
-
-        if (id != -1) {
-            // we found this codepoint in vocab, add it as a token
-            if (*n_tokens >= token_capacity) {
-                free(str_buffer);
-                return 0;
+// Appends one token per byte. With `special`, a "<...>" sequence that is in the vocabulary
+// becomes that token; without it, control tokens such as <|im_end|> stay ordinary text.
+static int append_text(
+    Tokenizer *t, const char *text, size_t length, int special,
+    int *tokens, int token_capacity, int *n_tokens
+) {
+    for (size_t i = 0; i < length; i++) {
+        int id = -1;
+        if (special && text[i] == '<') {
+            char special_token[64 + 1];
+            for (size_t k = 0; k < 64 && i + k < length; k++) {
+                special_token[k] = text[i + k];
+                if (text[i + k] == '>') {
+                    special_token[k + 1] = 0;
+                    id = token_lookup(t, special_token);
+                    if (id != -1)
+                        i += k;
+                    break;
+                }
             }
-            tokens[(*n_tokens)++] = id;
-        } else {
-            free(str_buffer);
+        }
+        if (id == -1) {
+            char byte[2] = {text[i], 0};
+            id = token_lookup(t, byte);
+        }
+        if (id == -1 || *n_tokens >= token_capacity)
             return 0;
-        }
+        tokens[(*n_tokens)++] = id;
     }
-
-    // merge the best consecutive pair each iteration
-    while (1) {
-        float best_score = -1e10;
-        int best_id = -1;
-        int best_idx = -1;
-
-        for (int i = 0; i < (*n_tokens - 1); i++) {
-            // check if we can merge the pair (tokens[i], tokens[i+1])
-            sprintf(str_buffer, "%s%s", t->vocab[tokens[i]], t->vocab[tokens[i + 1]]);
-            int id = token_lookup(t, str_buffer);
-
-            if (id != -1 && t->merge_scores[id] > best_score) {
-                // this merge pair exists in vocab! record its score and position
-                best_score = t->merge_scores[id];
-                best_id = id;
-                best_idx = i;
-            }
-        }
-
-        if (best_idx == -1)
-            break; // we couldn't find any more pairs to merge, so we're done
-
-        // merge the consecutive pair (best_idx, best_idx+1) into new token best_id
-        tokens[best_idx] = best_id;
-        // delete token at position best_idx+1, shift the entire sequence back 1
-        for (int i = best_idx + 1; i < (*n_tokens - 1); i++)
-            tokens[i] = tokens[i + 1];
-
-        (*n_tokens)--; // token length decreased
-    }
-
-    free(str_buffer);
     return 1;
+}
+
+// A pair of adjacent tokens that can be merged. It is stale once either token has changed.
+typedef struct {
+    float score;
+    int left;
+    int left_token;
+    int right_token;
+    int merged;
+} MergeCandidate;
+
+// best score first, then the leftmost pair
+static int merges_before(const MergeCandidate *a, const MergeCandidate *b) {
+    return a->score > b->score || (a->score == b->score && a->left < b->left);
+}
+
+static void push_merge(
+    Tokenizer *t, MergeCandidate *heap, size_t *heap_size, char *buffer,
+    const int *tokens, int left, int right
+) {
+    size_t left_length = strlen(t->vocab[tokens[left]]);
+    size_t right_length = strlen(t->vocab[tokens[right]]);
+    if (left_length + right_length > t->max_token_length)
+        return;
+    memcpy(buffer, t->vocab[tokens[left]], left_length);
+    memcpy(buffer + left_length, t->vocab[tokens[right]], right_length + 1);
+    int id = token_lookup(t, buffer);
+    if (id == -1 || t->merge_scores[id] <= UNMERGED_SCORE)
+        return;
+    MergeCandidate candidate = {t->merge_scores[id], left, tokens[left], tokens[right], id};
+    size_t slot = (*heap_size)++;
+    while (slot > 0 && merges_before(&candidate, &heap[(slot - 1) / 2])) {
+        heap[slot] = heap[(slot - 1) / 2];
+        slot = (slot - 1) / 2;
+    }
+    heap[slot] = candidate;
+}
+
+static MergeCandidate pop_merge(MergeCandidate *heap, size_t *heap_size) {
+    MergeCandidate top = heap[0], last = heap[--(*heap_size)];
+    size_t slot = 0;
+    for (;;) {
+        size_t child = 2 * slot + 1;
+        if (child >= *heap_size)
+            break;
+        if (child + 1 < *heap_size && merges_before(&heap[child + 1], &heap[child]))
+            child++;
+        if (!merges_before(&heap[child], &last))
+            break;
+        heap[slot] = heap[child];
+        slot = child;
+    }
+    heap[slot] = last;
+    return top;
+}
+
+// Repeatedly merges the best adjacent pair, in O(n log n).
+static int merge_tokens(Tokenizer *t, int *tokens, int *n_tokens) {
+    int n = *n_tokens;
+    if (n < 2)
+        return 1;
+    // every merge adds at most two candidates
+    if ((size_t)n > SIZE_MAX / (3 * sizeof(MergeCandidate)))
+        return 0;
+    int *previous = malloc((size_t)n * sizeof(int));
+    int *next = malloc((size_t)n * sizeof(int));
+    MergeCandidate *heap = malloc(3 * (size_t)n * sizeof(MergeCandidate));
+    char *buffer = malloc((size_t)t->max_token_length + 1);
+    int ok = previous && next && heap && buffer;
+    if (ok) {
+        size_t heap_size = 0;
+        for (int i = 0; i < n; i++) {
+            previous[i] = i - 1;
+            next[i] = i + 1 < n ? i + 1 : -1;
+        }
+        for (int i = 0; i + 1 < n; i++)
+            push_merge(t, heap, &heap_size, buffer, tokens, i, i + 1);
+        while (heap_size > 0) {
+            MergeCandidate best = pop_merge(heap, &heap_size);
+            int left = best.left, right = next[left];
+            if (tokens[left] != best.left_token || right < 0 || tokens[right] != best.right_token)
+                continue;
+            tokens[left] = best.merged;
+            tokens[right] = -1;
+            next[left] = next[right];
+            if (next[left] >= 0) {
+                previous[next[left]] = left;
+                push_merge(t, heap, &heap_size, buffer, tokens, left, next[left]);
+            }
+            if (previous[left] >= 0)
+                push_merge(t, heap, &heap_size, buffer, tokens, previous[left], left);
+        }
+        int count = 0;
+        for (int i = 0; i >= 0; i = next[i])
+            tokens[count++] = tokens[i];
+        *n_tokens = count;
+    }
+    free(previous);
+    free(next);
+    free(heap);
+    free(buffer);
+    return ok;
+}
+
+static int encode(Tokenizer *t, const char *text, int *tokens, int token_capacity, int *n_tokens) {
+    if (!t || !text || !tokens || !n_tokens || token_capacity <= 0)
+        return 0;
+    *n_tokens = 0;
+    return append_text(t, text, strlen(text), 1, tokens, token_capacity, n_tokens) &&
+        merge_tokens(t, tokens, n_tokens);
 }
 
 // ----------------------------------------------------------------------------
@@ -2194,6 +2236,7 @@ rq_status rq_model_get_info(const rq_model *model, rq_model_info *info) {
     info->mapped_bytes = (uint64_t)model->transformer.file_size;
     info->session_bytes = layout_run_state(NULL, config)
         + (uint64_t)config->vocab_size * sizeof(ProbIndex) + sizeof(rq_session);
+    info->heap_bytes = model->tokenizer.heap_bytes + sizeof(rq_model);
     return RQ_OK;
 }
 
@@ -2373,6 +2416,22 @@ rq_status rq_model_count_tokens(
     return status;
 }
 
+// Takes ownership of `tokens`.
+static rq_status start_tokens(
+    rq_session *session, int *tokens, size_t token_count, size_t max_new_tokens
+) {
+    size_t context_length = (size_t)session->transformer.config.seq_len;
+    if (token_count > context_length || max_new_tokens > context_length - token_count) {
+        free(tokens);
+        return RQ_CONTEXT_OVERFLOW;
+    }
+    session->prompt_tokens = tokens;
+    session->prompt_token_count = token_count;
+    session->max_new_tokens = max_new_tokens;
+    session->started = 1;
+    return RQ_OK;
+}
+
 rq_status rq_session_start(
     rq_session *session,
     const char *prompt,
@@ -2387,24 +2446,139 @@ rq_status rq_session_start(
     rq_status status = rq_session_reset(session);
     if (status != RQ_OK)
         return status;
-    size_t context_length = (size_t)session->transformer.config.seq_len;
-    if (max_new_tokens == 0 || max_new_tokens > context_length)
+    if (max_new_tokens == 0 || max_new_tokens > (size_t)session->transformer.config.seq_len)
         return RQ_INVALID_ARGUMENT;
     int *tokens = NULL;
     size_t token_count = 0;
     status = encode_prompt(session->model, prompt, prompt_length, system_prompt,
                            system_prompt_length, format, &tokens, &token_count);
+    return status == RQ_OK ? start_tokens(session, tokens, token_count, max_new_tokens) : status;
+}
+
+typedef struct {
+    Tokenizer *tokenizer;
+    int *tokens;
+    int capacity;
+    int count;
+    int ok;
+} ChatEncoder;
+
+static void chat_template_text(ChatEncoder *encoder, const char *text, size_t length) {
+    encoder->ok = encoder->ok && append_text(encoder->tokenizer, text, length, 1,
+        encoder->tokens, encoder->capacity, &encoder->count);
+}
+
+static void chat_content(ChatEncoder *encoder, const rq_message *message) {
+    encoder->ok = encoder->ok && append_text(encoder->tokenizer, message->content, message->length, 0,
+        encoder->tokens, encoder->capacity, &encoder->count);
+}
+
+// Encodes a conversation with the exported templates. Those only cover one user turn, so
+// longer conversations rebuild the ChatML turns that the templates are made of.
+static rq_status encode_chat(
+    rq_model *model, const rq_message *messages, size_t count, int **out_tokens, size_t *out_count
+) {
+    static const char assistant_header[] = "<|im_start|>assistant\n";
+    const size_t header_length = sizeof(assistant_header) - 1;
+    if (!messages || count == 0)
+        return RQ_INVALID_ARGUMENT;
+    size_t first = messages[0].role == RQ_ROLE_SYSTEM ? 1 : 0;
+    if ((count - first) % 2 != 1)
+        return RQ_INVALID_ARGUMENT;
+    uint64_t capacity = 2 * sizeof(model->tokenizer.prompt_template);
+    for (size_t i = 0; i < count; i++) {
+        rq_role expected = i < first ? RQ_ROLE_SYSTEM
+            : (i - first) % 2 == 0 ? RQ_ROLE_USER : RQ_ROLE_ASSISTANT;
+        if (messages[i].role != expected || (messages[i].length > 0 && !messages[i].content) ||
+            (messages[i].length > 0 && memchr(messages[i].content, '\0', messages[i].length)))
+            return RQ_INVALID_ARGUMENT;
+        if (messages[i].length > INT_MAX)
+            return RQ_OVERFLOW;
+        capacity += (uint64_t)messages[i].length + sizeof(model->tokenizer.prompt_template);
+        if (capacity > INT_MAX)
+            return RQ_OVERFLOW;
+    }
+
+    const char *before_user = model->tokenizer.prompt_template;
+    const char *user_mark = strstr(before_user, "%s");
+    if (!user_mark || strstr(user_mark + 2, "%s"))
+        return RQ_FORMAT_ERROR;
+    size_t before_user_length = (size_t)(user_mark - before_user);
+    const char *reply_start = user_mark + 2;
+    const char *header = strstr(reply_start, assistant_header);
+    if (count - first > 1 && !header)
+        return RQ_FORMAT_ERROR;
+    size_t turn_end_length = header ? (size_t)(header - reply_start) : 0;
+
+    ChatEncoder encoder = {&model->tokenizer, malloc((size_t)capacity * sizeof(int)), (int)capacity, 0, 1};
+    if (!encoder.tokens)
+        return RQ_OUT_OF_MEMORY;
+    if (first) {
+        const char *before_system = model->tokenizer.system_prompt_template;
+        const char *system_mark = strstr(before_system, "%s");
+        const char *second_mark = system_mark ? strstr(system_mark + 2, "%s") : NULL;
+        if (!second_mark || strstr(second_mark + 2, "%s")) {
+            free(encoder.tokens);
+            return RQ_FORMAT_ERROR;
+        }
+        chat_template_text(&encoder, before_system, (size_t)(system_mark - before_system));
+        chat_content(&encoder, &messages[0]);
+        chat_template_text(&encoder, system_mark + 2, (size_t)(second_mark - system_mark - 2));
+    } else {
+        chat_template_text(&encoder, before_user, before_user_length);
+    }
+    for (size_t i = first; i < count; i++) {
+        if (messages[i].role == RQ_ROLE_ASSISTANT)
+            chat_template_text(&encoder, assistant_header, header_length);
+        else if (i > first)
+            chat_template_text(&encoder, before_user, before_user_length);
+        chat_content(&encoder, &messages[i]);
+        if (i + 1 < count)
+            chat_template_text(&encoder, reply_start, turn_end_length);
+        else
+            chat_template_text(&encoder, reply_start, strlen(reply_start));
+    }
+    if (!encoder.ok || encoder.count == 0) {
+        free(encoder.tokens);
+        return RQ_FORMAT_ERROR;
+    }
+    if (!merge_tokens(&model->tokenizer, encoder.tokens, &encoder.count)) {
+        free(encoder.tokens);
+        return RQ_OUT_OF_MEMORY;
+    }
+    *out_tokens = encoder.tokens;
+    *out_count = (size_t)encoder.count;
+    return RQ_OK;
+}
+
+rq_status rq_model_count_chat_tokens(
+    rq_model *model, const rq_message *messages, size_t count, size_t *token_count
+) {
+    if (!token_count)
+        return RQ_INVALID_ARGUMENT;
+    *token_count = 0;
+    if (!model)
+        return RQ_INVALID_ARGUMENT;
+    int *tokens = NULL;
+    rq_status status = encode_chat(model, messages, count, &tokens, token_count);
+    free(tokens);
+    return status;
+}
+
+rq_status rq_session_start_chat(
+    rq_session *session, const rq_message *messages, size_t count, size_t max_new_tokens
+) {
+    if (!session)
+        return RQ_INVALID_ARGUMENT;
+    rq_status status = rq_session_reset(session);
     if (status != RQ_OK)
         return status;
-    if (token_count > context_length - max_new_tokens) {
-        free(tokens);
-        return RQ_CONTEXT_OVERFLOW;
-    }
-    session->prompt_tokens = tokens;
-    session->prompt_token_count = token_count;
-    session->max_new_tokens = max_new_tokens;
-    session->started = 1;
-    return RQ_OK;
+    if (max_new_tokens == 0 || max_new_tokens > (size_t)session->transformer.config.seq_len)
+        return RQ_INVALID_ARGUMENT;
+    int *tokens = NULL;
+    size_t token_count = 0;
+    status = encode_chat(session->model, messages, count, &tokens, &token_count);
+    return status == RQ_OK ? start_tokens(session, tokens, token_count, max_new_tokens) : status;
 }
 
 rq_status rq_session_get_progress(const rq_session *session, rq_progress *progress) {

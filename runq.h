@@ -32,6 +32,18 @@ typedef enum rq_prompt_format {
     RQ_PROMPT_CHAT = 1
 } rq_prompt_format;
 
+typedef enum rq_role {
+    RQ_ROLE_SYSTEM = 0,
+    RQ_ROLE_USER = 1,
+    RQ_ROLE_ASSISTANT = 2
+} rq_role;
+
+typedef struct rq_message {
+    rq_role role;
+    const char *content;
+    size_t length;
+} rq_message;
+
 /* Callers set struct_size to sizeof the struct before passing it in. */
 typedef struct rq_model_info {
     size_t struct_size;
@@ -41,6 +53,7 @@ typedef struct rq_model_info {
     int context_length;
     uint64_t mapped_bytes;  /* checkpoint size; read-only file mapping */
     uint64_t session_bytes; /* heap reserved by each session, excluding prompt tokens */
+    uint64_t heap_bytes;    /* approximate heap used by the model's tokenizer */
 } rq_model_info;
 
 typedef struct rq_progress {
@@ -84,7 +97,9 @@ rq_status rq_session_destroy(rq_session *session);
 /* Clears the KV, convolution and recurrent state, RNG, prompt and cancellation. */
 rq_status rq_session_reset(rq_session *session);
 /* Resets the session first, which also drops a cancellation requested earlier.
- * RQ_CONTEXT_OVERFLOW means the prompt plus max_new_tokens does not fit. */
+ * RQ_CONTEXT_OVERFLOW means the prompt plus max_new_tokens does not fit.
+ * Control tokens written in the prompt are interpreted; use rq_session_start_chat for
+ * untrusted text. */
 rq_status rq_session_start(
     rq_session *session,
     const char *prompt,
@@ -107,6 +122,22 @@ rq_status rq_session_next(
     int *token_id,
     const char **token_text,
     size_t *token_text_length
+);
+/* Starts a conversation: an optional system message, then alternating user and assistant
+ * messages ending with a user message. Message content is always plain text; unlike
+ * rq_session_start, strings such as <|im_end|> in it are not control tokens. More than one
+ * user turn requires a ChatML template and returns RQ_FORMAT_ERROR otherwise. */
+rq_status rq_session_start_chat(
+    rq_session *session,
+    const rq_message *messages,
+    size_t count,
+    size_t max_new_tokens
+);
+rq_status rq_model_count_chat_tokens(
+    rq_model *model,
+    const rq_message *messages,
+    size_t count,
+    size_t *token_count
 );
 rq_status rq_session_get_progress(const rq_session *session, rq_progress *progress);
 /* Borrows the logits of the latest step until the next session call. With a non-zero

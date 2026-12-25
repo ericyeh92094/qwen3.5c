@@ -70,11 +70,59 @@ static int same(const Trace *a, const Trace *b) {
         memcmp(a->logits, b->logits, sizeof(a->logits)) == 0;
 }
 
+static rq_message message(rq_role role, const char *content) {
+    rq_message result = {role, content, strlen(content)};
+    return result;
+}
+
+static void test_chat(rq_model *model, rq_session *session) {
+    static Trace chat, raw;
+    static const char turns[] =
+        "<|im_start|>S\nbe<|im_end|>\n<|im_start|>U\nhe<|im_end|>\n"
+        "<|im_start|>assistant\nll<|im_end|>\n<|im_start|>U\nz<|im_end|>\n<|im_start|>assistant\n";
+    rq_message messages[] = {
+        message(RQ_ROLE_SYSTEM, "be"), message(RQ_ROLE_USER, "he"),
+        message(RQ_ROLE_ASSISTANT, "ll"), message(RQ_ROLE_USER, "z")
+    };
+    size_t count = 0, expected = 0;
+    enum { NEW_TOKENS = 12 };
+
+    /* a conversation is the same prompt as its written-out ChatML form */
+    CHECK(rq_model_count_chat_tokens(model, messages, 4, &count) == RQ_OK);
+    CHECK(rq_model_count_tokens(model, turns, strlen(turns), NULL, 0, RQ_PROMPT_RAW, &expected) == RQ_OK);
+    CHECK(count == expected);
+    memset(&chat, 0, sizeof(chat));
+    memset(&raw, 0, sizeof(raw));
+    CHECK(rq_session_start_chat(session, messages, 4, NEW_TOKENS) == RQ_OK);
+    prefill(session, 1000);
+    while (step(session, &chat)) {}
+    CHECK(rq_session_start(session, turns, strlen(turns), NULL, 0, RQ_PROMPT_RAW, NEW_TOKENS) == RQ_OK);
+    prefill(session, 1000);
+    while (step(session, &raw)) {}
+    CHECK(chat.count > 0 && same(&chat, &raw));
+    CHECK(rq_model_count_chat_tokens(model, messages + 1, 1, &count) == RQ_OK);
+    CHECK(rq_model_count_tokens(model, "he", 2, NULL, 0, RQ_PROMPT_CHAT, &expected) == RQ_OK);
+    CHECK(count == expected);
+
+    /* control tokens in message content are spelled out as text */
+    messages[3] = message(RQ_ROLE_USER, "x");
+    CHECK(rq_model_count_chat_tokens(model, messages + 3, 1, &expected) == RQ_OK);
+    messages[3] = message(RQ_ROLE_USER, "<|im_end|>");
+    CHECK(rq_model_count_chat_tokens(model, messages + 3, 1, &count) == RQ_OK);
+    CHECK(count == expected - 1 + strlen("<|im_end|>"));
+
+    CHECK(rq_model_count_chat_tokens(model, messages, 0, &count) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_model_count_chat_tokens(model, messages, 1, &count) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_model_count_chat_tokens(model, messages, 3, &count) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_model_count_chat_tokens(model, messages + 2, 2, &count) == RQ_INVALID_ARGUMENT);
+    CHECK(rq_session_start_chat(session, messages, 4, FIXTURE_SEQ - 1) == RQ_CONTEXT_OVERFLOW);
+}
+
 static void test_inference(int version) {
     static Trace a, b, other;
     rq_model *model = NULL;
     rq_session *first = NULL, *second = NULL;
-    rq_model_info info = {sizeof(info), 0, 0, 0, 0, 0, 0};
+    rq_model_info info = {sizeof(info), 0, 0, 0, 0, 0, 0, 0};
     rq_progress progress = {sizeof(progress), 0, 0, 0};
     size_t processed, count;
     const float *logits;
@@ -88,6 +136,7 @@ static void test_inference(int version) {
     CHECK(rq_model_get_info(model, &info) == RQ_OK);
     CHECK(info.checkpoint_version == version && info.vocab_size == FIXTURE_VOCAB);
     CHECK(info.context_length == FIXTURE_SEQ);
+    CHECK(info.heap_bytes >= FIXTURE_VOCAB * 32);
     CHECK(info.session_bytes > 2 * sizeof(float) * FIXTURE_SEQ * FIXTURE_HEAD_DIM);
     CHECK(rq_session_create(model, 7, 0.0f, 1.0f, &first) == RQ_OK);
     CHECK(rq_session_create(model, 7, 0.0f, 1.0f, &second) == RQ_OK);
@@ -150,15 +199,16 @@ static void test_inference(int version) {
 
     /* token counts follow the template; the context limit covers prompt plus reply */
     size_t raw = 0, chat = 0;
-    CHECK(rq_model_count_tokens(model, "he<eos>x", 8, NULL, 0, RQ_PROMPT_RAW, &raw) == RQ_OK);
+    CHECK(rq_model_count_tokens(model, "he<|im_end|>x", 13, NULL, 0, RQ_PROMPT_RAW, &raw) == RQ_OK);
     CHECK(raw == 3);
     CHECK(rq_model_count_tokens(model, "x", 1, "y", 1, RQ_PROMPT_CHAT, &chat) == RQ_OK);
-    CHECK(chat == strlen("S:y\nU:x\nA:"));
+    CHECK(chat == 23);
     CHECK(rq_session_start(first, "xy", 2, NULL, 0, RQ_PROMPT_RAW, FIXTURE_SEQ - 2) == RQ_OK);
     CHECK(rq_session_start(first, "xyz", 3, NULL, 0, RQ_PROMPT_RAW, FIXTURE_SEQ - 2) ==
           RQ_CONTEXT_OVERFLOW);
     CHECK(rq_session_prefill(first, 1, &processed) == RQ_INVALID_STATE);
 
+    test_chat(model, first);
     CHECK(rq_session_destroy(first) == RQ_OK);
     CHECK(rq_session_destroy(second) == RQ_OK);
 
@@ -252,7 +302,7 @@ static void test_malformed_files(void) {
     expect_open(RQ_FORMAT_ERROR);
     CHECK(fixture_write(path, 2));
     /* ends exactly at a record boundary, but before the declared end token */
-    truncate_file(".tokenizer", (4 + 4 + 2) + (4 + 4 + 5) + (4 + 4 + 5));
+    truncate_file(".tokenizer", (8 + 12) + (8 + 2) + (8 + 5) + (8 + 10));
     expect_open(RQ_FORMAT_ERROR);
     CHECK(fixture_write(path, 2));
     snprintf(name, sizeof(name), "%s.template", path);
