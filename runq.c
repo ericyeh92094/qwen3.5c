@@ -2731,8 +2731,33 @@ static void chat_template_text(ChatEncoder *encoder, const char *text, size_t le
         encoder->tokens, encoder->capacity, &encoder->count);
 }
 
+// Content is plain text, so that untrusted input cannot act as control tokens. The markers of
+// tool calls are recognized where they are legitimate: in the host's instructions and in
+// replies that the model itself wrote with them.
 static void chat_content(ChatEncoder *encoder, const rq_message *message) {
-    encoder->ok = encoder->ok && append_text(encoder->tokenizer, message->content, message->length, 0,
+    static const char *const markers[] = {"<tool_call>", "</tool_call>"};
+    const char *text = message->content;
+    size_t left = message->length, plain = 0;
+    int recognized = message->role == RQ_ROLE_SYSTEM || message->role == RQ_ROLE_ASSISTANT;
+    while (plain < left) {
+        size_t marker = 0;
+        for (int i = 0; recognized && i < 2; i++) {
+            size_t length = strlen(markers[i]);
+            if (left - plain >= length && memcmp(text + plain, markers[i], length) == 0)
+                marker = length;
+        }
+        if (marker == 0) {
+            plain++;
+            continue;
+        }
+        encoder->ok = encoder->ok && append_text(encoder->tokenizer, text, plain, 0,
+            encoder->tokens, encoder->capacity, &encoder->count);
+        chat_template_text(encoder, text + plain, marker);
+        text += plain + marker;
+        left -= plain + marker;
+        plain = 0;
+    }
+    encoder->ok = encoder->ok && append_text(encoder->tokenizer, text, plain, 0,
         encoder->tokens, encoder->capacity, &encoder->count);
 }
 

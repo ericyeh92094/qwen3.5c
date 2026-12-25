@@ -133,8 +133,9 @@ rq_status rq_session_next(
 );
 /* Starts a conversation: an optional system message, then alternating user and assistant
  * messages ending with a user message. After an assistant message there may be a tool result
- * instead of a user message. Message content is always plain text; unlike
- * rq_session_start, strings such as <|im_end|> in it are not control tokens. More than one
+ * instead of a user message. Message content is plain text; unlike
+ * rq_session_start, strings such as <|im_end|> in it are not control tokens. The exception is
+ * <tool_call> and </tool_call> in system and assistant messages, as the model was trained. More than one
  * user turn requires a ChatML template and returns RQ_FORMAT_ERROR otherwise. */
 rq_status rq_session_start_chat(
     rq_session *session,

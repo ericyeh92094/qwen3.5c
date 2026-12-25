@@ -27,10 +27,13 @@ PROMPTS = [
     '把下面的句子翻成英文：「明天下午三點在會議室開會，請準時出席。」',
 ]
 CALL = '{"type":"tool_call","name":"clock.now","arguments":{}}'
+NATIVE_CALL = '<tool_call>\n<function=clock.now>\n</function>\n</tool_call>'
 CONVERSATIONS = [
     [('user', 'Hi'), ('assistant', 'Hello!'), ('user', '現在幾點？')],
     [('system', 'Be brief.'), ('user', 'Hi'), ('assistant', 'Hello!'), ('user', 'Bye')],
     [('system', 'Use tools.'), ('user', '幾點了？'), ('assistant', CALL), ('tool', '{"ok":true}')],
+    [('system', f'Call functions like this:\n{NATIVE_CALL}'), ('user', '幾點了？'),
+     ('assistant', NATIVE_CALL), ('tool', '{"ok":true}')],
     [('system', 'Use tools.'), ('user', 'Hi'), ('assistant', 'Hello!'), ('user', 'Time?'),
      ('assistant', CALL), ('tool', '{"ok":false}'), ('assistant', CALL), ('tool', '{"ok":true}')],
 ]

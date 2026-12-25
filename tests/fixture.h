@@ -15,7 +15,7 @@ enum {
     FIXTURE_KV_HEADS = 1,
     FIXTURE_HEAD_DIM = 32, /* heads * head_dim != dim, as in released Qwen3/Qwen3.5 models */
     FIXTURE_VOCAB = 300,
-    FIXTURE_TOKENS = 261,  /* fewer than FIXTURE_VOCAB: exported vocabularies are padded */
+    FIXTURE_TOKENS = 262,  /* fewer than FIXTURE_VOCAB: exported vocabularies are padded */
     FIXTURE_SEQ = 128,
     FIXTURE_GROUP = 16,
     FIXTURE_EOS = 257,
@@ -75,7 +75,8 @@ static int fixture_tokenizer(const char *path) {
     const uint32_t header[3] = {12, FIXTURE_BOS, FIXTURE_EOS};
     fwrite(header, sizeof(header), 1, f);
     for (int id = 0; id < FIXTURE_TOKENS; id++) {
-        static const char *const extra[] = {"he", "<|im_end|>", "<bos>", "ll", "<|im_start|>"};
+        static const char *const extra[] = {"he", "<|im_end|>", "<bos>", "ll", "<|im_start|>",
+                                            "<tool_call>"};
         char byte = (char)id; /* id 0 is the NUL byte, which byte-level BPE vocabularies contain */
         const char *text = id < 256 ? &byte : extra[id - 256];
         uint32_t length = id < 256 ? 1 : (uint32_t)strlen(text);

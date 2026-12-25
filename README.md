@@ -70,7 +70,8 @@ reserves, and `rq_model_count_tokens` measures a rendered prompt before it is st
 
 `rq_session_start_chat` renders a multi-turn conversation, including tool results, the way
 the official Qwen3.5 template does. It treats message content as plain text, so control
-tokens inside untrusted input have no effect.
+tokens inside untrusted input have no effect. Only `<tool_call>` and `</tool_call>` in system
+and assistant messages are encoded as the tokens the model was trained with.
 
 A session keeps its evaluated tokens and reuses them when the next prompt starts the same
 way, with exactly the same results as a new session. This makes follow-up turns, tool loops

@@ -111,6 +111,20 @@ static void test_chat(rq_model *model, rq_session *session) {
     CHECK(rq_model_count_chat_tokens(model, messages + 3, 1, &count) == RQ_OK);
     CHECK(count == expected - 1 + strlen("<|im_end|>"));
 
+    /* except the markers of tool calls in what the host and the model wrote */
+    for (int i = 0; i < 4; i++) {
+        rq_message marked[4];
+        size_t literal;
+        memcpy(marked, messages, sizeof(marked));
+        marked[3] = message(RQ_ROLE_USER, "x");
+        marked[i] = message(messages[i].role, "xx");
+        CHECK(rq_model_count_chat_tokens(model, marked, 4, &expected) == RQ_OK);
+        marked[i] = message(messages[i].role, "x<tool_call>x");
+        CHECK(rq_model_count_chat_tokens(model, marked, 4, &count) == RQ_OK);
+        literal = strlen("<tool_call>") - 1; /* "ll" is one token */
+        CHECK(count == expected + (i % 2 == 0 ? 1 : literal));
+    }
+
     /* a tool result is marked as such; its content is text as well */
     {
         static const char written[] =
