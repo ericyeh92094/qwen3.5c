@@ -159,7 +159,45 @@ static void test_gated_delta(void) {
     }
 }
 
+static void test_core_selection(void) {
+    static const struct {
+        int capacity[8];
+        int picked;
+        const char *fast;
+    } cases[] = {
+        {{414, 414, 414, 414, 1024, 1024, 1024, 1024}, 4, "00001111"},  // RK3588
+        {{414, 414, 414, 414, 1002, 1002, 1024, 1024}, 4, "00001111"},  // slightly slower bin
+        {{0, 0, 414, 414, 0, 0, 0, 1024}, 1, "00000001"},               // restricted affinity
+        {{1024, 1024, 1024, 1024, 0, 0, 0, 0}, 0, NULL},                // one kind of core
+        {{0}, 0, NULL}
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        unsigned char fast[8];
+        int picked = pick_fast_cores(cases[c].capacity, 8, fast);
+        int same = picked == cases[c].picked;
+        for (int i = 0; same && picked && i < 8; i++)
+            same = fast[i] == (cases[c].fast[i] == '1');
+        if (!same) {
+            fprintf(stderr, "core selection case %d is wrong\n", (int)c);
+            exit(EXIT_FAILURE);
+        }
+    }
+#ifdef __linux__
+    cpu_set_t before, after;
+    sched_getaffinity(0, sizeof(before), &before);
+    int count = rq_use_fast_cores();
+    sched_getaffinity(0, sizeof(after), &after);
+    if (count ? CPU_COUNT(&after) != count || count >= CPU_COUNT(&before)
+              : !CPU_EQUAL(&before, &after)) {
+        fprintf(stderr, "rq_use_fast_cores left an unexpected affinity\n");
+        exit(EXIT_FAILURE);
+    }
+    printf("fast cores in use: %d of %d\n", count, CPU_COUNT(&before));
+#endif
+}
+
 int main(void) {
+    test_core_selection();
     test_token_merging();
     test_gated_delta();
     test_quantized_matmul();

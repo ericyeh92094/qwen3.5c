@@ -112,7 +112,7 @@ both their Cortex-A76 and Cortex-A55 cores:
 
 ```aiignore
 make rk3588
-OMP_NUM_THREADS=4 OMP_PROC_BIND=close OMP_PLACES=cores ./runq Qwen3.5-0.8B.bin
+./runq Qwen3.5-0.8B.bin
 ```
 
 ARM64 builds use NEON for Q8 matrix multiplication, attention dot products, and
@@ -122,11 +122,13 @@ widening NEON multiplies instead. Neither target requires SVE, a GPU, or the NPU
 For a single-threaded build without OpenMP, `make` also enables baseline NEON
 automatically on AArch64.
 
-On ARM, the OpenMP runtime chooses the default thread count rather than forcing
-10 threads. Benchmark four versus eight threads on RK3588; memory bandwidth,
-cooling, and the mix of big/little cores affect the best setting. For big-core-only
-execution, use `taskset -c <big-core-list>` before `./runq`, selecting CPU IDs from
-your board's topology rather than assuming a fixed numbering.
+On Linux, the program detects cores of different speed and runs one thread on each fast
+core; on RK3588 those are the four Cortex-A76 cores. Qwen3.5-2B then reads 12.7 and
+generates 10.6 tokens/s, against 5.6 and 5.0 with one thread on every core, because the
+fast cores no longer wait for the slow ones. With other programs keeping two cores busy it
+was also about 20% faster than four unpinned threads. An affinity set with `taskset` is
+respected; set `OMP_PROC_BIND`, `OMP_PLACES` or `GOMP_CPU_AFFINITY` to choose the placement
+yourself. Library users call `rq_use_fast_cores` on the thread that runs inference.
 
 Cross-compile from Linux with `make rk3588 CC=aarch64-linux-gnu-gcc` (or use
 `arm64` for other ARMv8-A CPUs). Copy the executable and exported model/sidecars

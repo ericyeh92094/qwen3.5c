@@ -2,7 +2,9 @@
  * Build with -DUSE_VULKAN (see `make vulkan`) to run the whole forward pass, with batched
  * prompt prefill, on a Vulkan compute device. CPU kernels are shared by all builds. */
 
-#ifndef _WIN32
+#if defined(__linux__)
+#define _GNU_SOURCE // sched_setaffinity
+#elif !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -38,6 +40,10 @@
     #include <sys/mman.h>
 #endif
 
+#if defined(__linux__)
+    #include <sched.h>
+#endif
+
 // MSVC only provides C11 atomics behind an experimental switch
 #if defined(_MSC_VER) && !defined(__clang__)
 typedef volatile LONG CancelFlag;
@@ -49,6 +55,71 @@ typedef atomic_int CancelFlag;
 #define cancel_flag_set(flag, value) atomic_store((flag), (value))
 #define cancel_flag_get(flag) (atomic_load(flag) != 0)
 #endif
+
+// ----------------------------------------------------------------------------
+// Thread placement
+
+// Marks the cores within 80% of the fastest one, which tolerates small differences between
+// cores of the same type. Capacities <= 0 are unusable cores. Returns how many are marked,
+// or 0 if that would be all usable cores.
+static int pick_fast_cores(const int *capacity, int count, unsigned char *fast) {
+    int best = 0, usable = 0, picked = 0;
+    for (int i = 0; i < count; i++) {
+        usable += capacity[i] > 0;
+        if (capacity[i] > best)
+            best = capacity[i];
+    }
+    for (int i = 0; i < count; i++) {
+        fast[i] = capacity[i] > 0 && (int64_t)capacity[i] * 5 >= (int64_t)best * 4;
+        picked += fast[i];
+    }
+    return picked < usable ? picked : 0;
+}
+
+int rq_use_fast_cores(void) {
+#if defined(__linux__)
+    if (getenv("OMP_PROC_BIND") || getenv("OMP_PLACES") || getenv("GOMP_CPU_AFFINITY"))
+        return 0;
+    cpu_set_t allowed, chosen;
+    int capacity[CPU_SETSIZE] = {0};
+    unsigned char fast[CPU_SETSIZE];
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+        return 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        if (!CPU_ISSET(cpu, &allowed))
+            continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        FILE *file = fopen(path, "r");
+        int ok = file && fscanf(file, "%d", &capacity[cpu]) == 1 && capacity[cpu] > 0;
+        if (file)
+            fclose(file);
+        if (!ok)
+            return 0;
+    }
+    int count = pick_fast_cores(capacity, CPU_SETSIZE, fast);
+    if (count == 0)
+        return 0;
+    #ifdef _OPENMP
+    // more threads than fast cores were asked for: leave their placement to the system
+    if (getenv("OMP_NUM_THREADS") && omp_get_max_threads() > count)
+        return 0;
+    #endif
+    CPU_ZERO(&chosen);
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
+        if (fast[cpu])
+            CPU_SET(cpu, &chosen);
+    if (sched_setaffinity(0, sizeof(chosen), &chosen) != 0)
+        return 0;
+    #ifdef _OPENMP
+    if (!getenv("OMP_NUM_THREADS"))
+        omp_set_num_threads(count);
+    #endif
+    return count;
+#else
+    return 0;
+#endif
+}
 
 // ----------------------------------------------------------------------------
 // Transformer model
@@ -2932,6 +3003,7 @@ int main(int argc, char *argv[]) {
     if (getenv("OMP_NUM_THREADS") == NULL)
         omp_set_num_threads(10);
     #endif
+    rq_use_fast_cores();
     // default parameters
     char *checkpoint_path = NULL;  // e.g. out/model.bin
     float temperature = 1.0f;   // 0 = greedy deterministic. 1.0 = original. don't set higher

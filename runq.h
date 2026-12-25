@@ -146,6 +146,14 @@ rq_status rq_session_logits(const rq_session *session, const float **logits, siz
 /* May be called from a cancellation thread while the session remains alive. */
 rq_status rq_session_cancel(rq_session *session);
 
+/* On CPUs with fast and slow cores, restricts the calling thread, and the OpenMP threads it
+ * starts afterwards, to the fast ones and uses one thread per fast core. Waiting for slow
+ * cores otherwise makes inference slower than leaving them out. Call it on the thread that
+ * runs inference. Respects OMP_NUM_THREADS and any existing affinity, and does nothing if
+ * OMP_PROC_BIND, OMP_PLACES or GOMP_CPU_AFFINITY is set. Returns the number of cores, or 0
+ * if nothing was changed. Linux only; elsewhere it returns 0. */
+int rq_use_fast_cores(void);
+
 const char *rq_status_message(rq_status status);
 
 #ifdef __cplusplus
