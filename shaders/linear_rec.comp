@@ -40,7 +40,7 @@ void main() {
         for (uint d = lid; d < VALD; d += 128u) {
             float memory = 0.0;
             for (uint i = 0u; i < KEYD; i++)
-                memory += lin[sbase + i * VALD + d] * ks[i];
+                memory += lin[sbase + i * VALD + d] * decay * ks[i];
             float delta = (af[tb + 2u * KEY_DIM + h * VALD + d] - memory) * beta;
             float output_value = 0.0;
             for (uint i = 0u; i < KEYD; i++) {

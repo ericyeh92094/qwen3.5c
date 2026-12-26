@@ -45,6 +45,62 @@ compiler and OpenMP runtime must be installed. For a portable binary, use
 Run `make test` to check the CPU kernels; pass the same architecture flags in
 `CFLAGS` when testing a specialized build.
 
+### Embeddable C library
+
+`make library` builds the CPU-only static library `librunq.a`; include `runq.h`
+from a C or C++ consumer. The library build excludes the CLI `main` and Vulkan
+backend. Link the math library (`-lm`) and use the same target-specific
+`CFLAGS`, `LDFLAGS`, and `LDLIBS` used to build the library. The public C API
+is provisional (`RQ_ABI_VERSION` 1).
+
+`CMakeLists.txt` builds the same library on Linux, macOS and Windows (MSVC) and
+installs a `runq::runq` CMake package. Pass `-DRUNQ_OPENMP=ON` for multithreaded
+kernels, and target flags such as `-march=armv8.2-a+dotprod` through `CMAKE_C_FLAGS`.
+
+The model owns the shared checkpoint weights and tokenizer. Each session owns
+its inference state and sampler, so sessions can be interleaved on one owner
+thread. Close a model only after destroying all its sessions; otherwise
+`rq_model_close` returns `RQ_BUSY`. `rq_session_cancel` is the only operation
+intended to be called from a separate cancellation thread while that session
+remains alive. `rq_session_prefill` bounds each prefill call by the requested
+token count, and `rq_session_next` returns one generated token at a time. The
+token text is borrowed from the model and remains valid until it is closed.
+`rq_model_get_info` reports the mapped checkpoint size and the memory each session
+reserves, and `rq_model_count_tokens` measures a rendered prompt before it is started.
+
+`rq_session_start_chat` renders a multi-turn conversation, including tool results, the way
+the official Qwen3.5 template does. It treats message content as plain text, so control
+tokens inside untrusted input have no effect. Only `<tool_call>` and `</tool_call>` in system
+and assistant messages are encoded as the tokens the model was trained with.
+
+A session keeps its evaluated tokens and reuses them when the next prompt starts the same
+way, with exactly the same results as a new session. This makes follow-up turns, tool loops
+and repeated system messages cheap; `rq_session_get_progress` reports `reused_tokens`. Call
+`rq_session_reset` to erase the previous conversation from memory.
+
+`rq_session_prefill` evaluates up to 8 tokens together. On four Cortex-A76 cores (RK3588S)
+four tokens of Qwen3.5-2B take 88 ms, one takes 77 ms. Groups of 8 are no faster per token
+there and take longer to cancel.
+
+For the same reason generation predicts up to 3 tokens from repeated text and evaluates them
+together with the last one. Each token is still sampled from its own logits, and predictions
+that differ are undone, so the result is exactly the same as without. Quotes, lists and
+function calls become up to twice as fast; other text stays about as fast as before.
+`rq_session_set_draft_text` names text to expect, `rq_session_set_max_draft` turns this off,
+and `rq_session_get_progress` reports `drafted_tokens`.
+
+The checkpoint must be in this engine's exported format and have the tokenizer
+and prompt-template sidecars required by the selected tokenizer mode. Build and
+run the kernel and API tests with `make test`; they use generated random-weight
+checkpoints. `make compare-reference` checks that the library and CLI reproduce the
+logits, sampled tokens and text of the engine before the library was added, bit for
+bit. To compare a real model, use `make compare-reference CHECKPOINT=/path/to/model.bin`.
+Two behaviour fixes made since are applied to the old engine first; see the script.
+
+`tests/compare_huggingface.py EXPORTED.bin HF_DIRECTORY` checks the engine against the
+official implementation with the original weights and chat template. For Qwen3.5-2B, 136 of 138 greedy
+choices match, with a mean KL divergence of 0.002, which is what Q8 quantization accounts for.
+
 On x86-64 CPUs supporting both AVX2 and FMA, `make intel` enables those
 instructions and OpenMP. It is not safe to run on CPUs lacking either feature.
 For example:
@@ -73,7 +129,7 @@ both their Cortex-A76 and Cortex-A55 cores:
 
 ```aiignore
 make rk3588
-OMP_NUM_THREADS=4 OMP_PROC_BIND=close OMP_PLACES=cores ./runq Qwen3.5-0.8B.bin
+./runq Qwen3.5-0.8B.bin
 ```
 
 ARM64 builds use NEON for Q8 matrix multiplication, attention dot products, and
@@ -83,11 +139,13 @@ widening NEON multiplies instead. Neither target requires SVE, a GPU, or the NPU
 For a single-threaded build without OpenMP, `make` also enables baseline NEON
 automatically on AArch64.
 
-On ARM, the OpenMP runtime chooses the default thread count rather than forcing
-10 threads. Benchmark four versus eight threads on RK3588; memory bandwidth,
-cooling, and the mix of big/little cores affect the best setting. For big-core-only
-execution, use `taskset -c <big-core-list>` before `./runq`, selecting CPU IDs from
-your board's topology rather than assuming a fixed numbering.
+On Linux, the program detects cores of different speed and runs one thread on each fast
+core; on RK3588 those are the four Cortex-A76 cores. Qwen3.5-2B then reads 12.7 and
+generates 10.6 tokens/s, against 5.6 and 5.0 with one thread on every core, because the
+fast cores no longer wait for the slow ones. With other programs keeping two cores busy it
+was also about 20% faster than four unpinned threads. An affinity set with `taskset` is
+respected; set `OMP_PROC_BIND`, `OMP_PLACES` or `GOMP_CPU_AFFINITY` to choose the placement
+yourself. Library users call `rq_use_fast_cores` on the thread that runs inference.
 
 Cross-compile from Linux with `make rk3588 CC=aarch64-linux-gnu-gcc` (or use
 `arm64` for other ARMv8-A CPUs). Copy the executable and exported model/sidecars
