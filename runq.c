@@ -282,9 +282,9 @@ static void recurrent_sizes(const Config *p, size_t *conv_values, size_t *recurr
         * (size_t)p->linear_key_head_dim : 0;
 }
 
-// Zeroed memory for the large buffers of a session. Where possible it is mapped directly, so
-// that pages are only used once they are touched, and go back to the system when the buffer is
-// freed. A malloc that has seen large blocks before may do neither.
+// Zeroed memory for the large buffers of a session. On Linux it is mapped directly, so that
+// pages are only used once they are touched, and go back to the system when the buffer is
+// freed. The malloc of glibc does neither after it has seen a large block being freed.
 #define BUFFER_HEADER 64
 
 static void *alloc_buffer(uint64_t count, size_t size) {
@@ -292,10 +292,7 @@ static void *alloc_buffer(uint64_t count, size_t size) {
         return NULL;
     size_t mapped = 0, total = (size_t)count * size + BUFFER_HEADER;
     char *block = NULL;
-    #if !defined(_WIN32)
-    #ifndef MAP_ANONYMOUS
-    #define MAP_ANONYMOUS MAP_ANON
-    #endif
+    #if defined(__linux__)
     if (total >= (size_t)1 << 20) {
         block = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (block == MAP_FAILED)
@@ -317,7 +314,7 @@ static void free_buffer(void *buffer) {
     char *block = (char *)buffer - BUFFER_HEADER;
     size_t mapped;
     memcpy(&mapped, block, sizeof(mapped));
-    #if !defined(_WIN32)
+    #if defined(__linux__)
     if (mapped) {
         munmap(block, mapped);
         return;
