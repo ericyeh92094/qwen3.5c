@@ -282,6 +282,50 @@ static void recurrent_sizes(const Config *p, size_t *conv_values, size_t *recurr
         * (size_t)p->linear_key_head_dim : 0;
 }
 
+// Zeroed memory for the large buffers of a session. Where possible it is mapped directly, so
+// that pages are only used once they are touched, and go back to the system when the buffer is
+// freed. A malloc that has seen large blocks before may do neither.
+#define BUFFER_HEADER 64
+
+static void *alloc_buffer(uint64_t count, size_t size) {
+    if (count > (SIZE_MAX - BUFFER_HEADER) / size)
+        return NULL;
+    size_t mapped = 0, total = (size_t)count * size + BUFFER_HEADER;
+    char *block = NULL;
+    #if !defined(_WIN32)
+    #ifndef MAP_ANONYMOUS
+    #define MAP_ANONYMOUS MAP_ANON
+    #endif
+    if (total >= (size_t)1 << 20) {
+        block = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (block == MAP_FAILED)
+            return NULL;
+        mapped = total;
+    }
+    #endif
+    if (!mapped)
+        block = calloc(1, total);
+    if (!block)
+        return NULL;
+    memcpy(block, &mapped, sizeof(mapped));
+    return block + BUFFER_HEADER;
+}
+
+static void free_buffer(void *buffer) {
+    if (!buffer)
+        return;
+    char *block = (char *)buffer - BUFFER_HEADER;
+    size_t mapped;
+    memcpy(&mapped, block, sizeof(mapped));
+    #if !defined(_WIN32)
+    if (mapped) {
+        munmap(block, mapped);
+        return;
+    }
+    #endif
+    free(block);
+}
+
 // tokens that forward_cpu() can process together
 #define MAX_BATCH 8
 // predicted tokens that can be evaluated together with the last one
@@ -290,11 +334,11 @@ static void recurrent_sizes(const Config *p, size_t *conv_values, size_t *recurr
 // Allocates the per-session buffers, or only adds up their size when `s` is NULL.
 static uint64_t layout_run_state(RunState *s, const Config *p) {
     uint64_t total = 0;
-    // calloc instead of malloc: the caches and recurrent state must start at zero
+    // the caches and recurrent state must start at zero
     #define STATE_BUFFER(field, count) do { \
         uint64_t n_ = (uint64_t)(count); \
         total += n_ * sizeof(*((RunState *)0)->field); \
-        if (s) s->field = calloc((size_t)n_, sizeof(*s->field)); \
+        if (s) s->field = alloc_buffer(n_, sizeof(*s->field)); \
     } while (0)
     int all_heads_dim = p->n_heads * p->head_dim;
     int kv_dim = p->n_kv_heads * p->head_dim;
@@ -373,30 +417,30 @@ static int malloc_run_state(RunState* s, Config *p) {
 }
 
 static void free_run_state(RunState* s) {
-    free(s->x);
-    free(s->xb);
-    free(s->hb);
-    free(s->hb2);
-    free(s->xq.q);
-    free(s->xq.s);
-    free(s->hq.q);
-    free(s->hq.s);
-    free(s->q);
-    free(s->k_full);
-    free(s->att);
-    free(s->logits);
-    free(s->key_cache);
-    free(s->value_cache);
-    free(s->q_gate);
-    free(s->linear_qkv);
-    free(s->linear_z);
-    free(s->linear_b);
-    free(s->linear_a);
-    free(s->linear_conv_state);
-    free(s->linear_recurrent_state);
-    free(s->linear_kept);
-    free(s->rope_cos);
-    free(s->rope_sin);
+    free_buffer(s->x);
+    free_buffer(s->xb);
+    free_buffer(s->hb);
+    free_buffer(s->hb2);
+    free_buffer(s->xq.q);
+    free_buffer(s->xq.s);
+    free_buffer(s->hq.q);
+    free_buffer(s->hq.s);
+    free_buffer(s->q);
+    free_buffer(s->k_full);
+    free_buffer(s->att);
+    free_buffer(s->logits);
+    free_buffer(s->key_cache);
+    free_buffer(s->value_cache);
+    free_buffer(s->q_gate);
+    free_buffer(s->linear_qkv);
+    free_buffer(s->linear_z);
+    free_buffer(s->linear_b);
+    free_buffer(s->linear_a);
+    free_buffer(s->linear_conv_state);
+    free_buffer(s->linear_recurrent_state);
+    free_buffer(s->linear_kept);
+    free_buffer(s->rope_cos);
+    free_buffer(s->rope_sin);
 }
 
 const char *rq_status_message(rq_status status) {
@@ -2167,11 +2211,11 @@ static void build_sampler(Sampler *sampler, int vocab_size, float temperature, f
     sampler->topp = topp;
     sampler->rng_state = rng_seed;
     // buffer only used with nucleus sampling; may not need but it's ~small
-    sampler->probindex = malloc(sampler->vocab_size * sizeof(ProbIndex));
+    sampler->probindex = alloc_buffer(sampler->vocab_size, sizeof(ProbIndex));
 }
 
 static void free_sampler(Sampler *sampler) {
-    free(sampler->probindex);
+    free_buffer(sampler->probindex);
 }
 
 static unsigned int random_u32(unsigned long long *state) {
@@ -2580,7 +2624,7 @@ static void free_session(rq_session *session) {
     free(session->evaluated);
     free(session->draft_text);
     for (int i = 0; i < SNAPSHOTS; i++)
-        free(session->snapshots[i].state);
+        free_buffer(session->snapshots[i].state);
     free_sampler(&session->sampler);
     free_run_state(&session->transformer.state);
     free(session);
@@ -2622,7 +2666,7 @@ rq_status rq_session_create(
     session->evaluated = malloc((size_t)model->transformer.config.seq_len * sizeof(int));
     int ok = session->sampler.probindex && session->evaluated;
     for (int i = 0; ok && conv + recurrent > 0 && i < SNAPSHOTS; i++) {
-        session->snapshots[i].state = malloc((conv + recurrent) * sizeof(float));
+        session->snapshots[i].state = alloc_buffer(conv + recurrent, sizeof(float));
         ok = session->snapshots[i].state != NULL;
     }
     if (!ok) {
