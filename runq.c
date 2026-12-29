@@ -2076,11 +2076,18 @@ struct rq_model {
 
 // The recurrent state after `length` tokens. Unlike the attention cache, which is indexed by
 // position, it cannot be cut back, so it is saved where a later prompt may continue from.
-enum { SNAPSHOT_SHARED, SNAPSHOT_PROMPT, SNAPSHOTS };
+enum { SNAPSHOT_SHARED, SNAPSHOT_QUESTION, SNAPSHOT_PROMPT, SNAPSHOTS };
 typedef struct {
     size_t length; // 0 if unused
     float *state;  // convolution state, then recurrent state
 } Snapshot;
+
+// Where a chat prompt is likely to part from the next one, in tokens; 0 if unknown.
+typedef struct {
+    size_t shared;   // after the system message: another conversation
+    size_t question; // after the last question: the next question in this conversation, because
+                     // the template leaves the lead of a reply out of all earlier replies
+} Branches;
 
 // Predictions pay off only if evaluating several tokens takes little longer than one, which
 // needs the fast kernels and enough threads to be limited by memory instead of arithmetic.
@@ -2104,7 +2111,7 @@ struct rq_session {
     size_t used_positions;  // cache rows that have been written since the last reset
     size_t reused_tokens;
     int *evaluated;         // the `position` tokens that the state and the cache stand for
-    size_t shared_length;   // leading prompt tokens that other prompts are likely to share
+    Branches branches;      // of the current prompt
     Snapshot snapshots[SNAPSHOTS];
     size_t max_new_tokens;
     size_t generated_tokens;
@@ -2704,7 +2711,7 @@ static void end_prompt(rq_session *session) {
     session->prompt_token_count = 0;
     session->prefill_position = 0;
     session->reused_tokens = 0;
-    session->shared_length = 0;
+    session->branches = (Branches){0, 0};
     session->max_new_tokens = 0;
     session->generated_tokens = 0;
     session->next_input_token = 0;
@@ -2848,7 +2855,7 @@ rq_status rq_model_count_tokens(
 
 // Takes ownership of `tokens`.
 static rq_status start_tokens(
-    rq_session *session, int *tokens, size_t token_count, size_t shared_length, size_t max_new_tokens
+    rq_session *session, int *tokens, size_t token_count, Branches branches, size_t max_new_tokens
 ) {
     size_t context_length = (size_t)session->transformer.config.seq_len;
     if (token_count > context_length || max_new_tokens > context_length - token_count) {
@@ -2858,7 +2865,7 @@ static rq_status start_tokens(
     session->prompt_tokens = tokens;
     session->prompt_token_count = token_count;
     session->max_new_tokens = max_new_tokens;
-    session->shared_length = shared_length;
+    session->branches = branches;
     session->started = 1;
     reuse_prefix(session);
     return RQ_OK;
@@ -2882,7 +2889,7 @@ rq_status rq_session_start(
     size_t token_count = 0;
     rq_status status = encode_prompt(session->model, prompt, prompt_length, system_prompt,
                                      system_prompt_length, format, &tokens, &token_count);
-    return status == RQ_OK ? start_tokens(session, tokens, token_count, 0, max_new_tokens) : status;
+    return status == RQ_OK ? start_tokens(session, tokens, token_count, (Branches){0, 0}, max_new_tokens) : status;
 }
 
 rq_status rq_session_set_max_draft(rq_session *session, int max_draft) {
@@ -2967,7 +2974,7 @@ rq_status rq_session_set_draft_text(rq_session *session, const char *text, size_
 // longer conversations rebuild the ChatML turns that the templates are made of.
 static rq_status encode_chat(
     rq_model *model, const rq_message *messages, size_t count,
-    int **out_tokens, size_t *out_count, size_t *out_shared_length
+    int **out_tokens, size_t *out_count, Branches *out_branches
 ) {
     static const char assistant_header[] = "<|im_start|>assistant\n";
     static const char before_result[] = "<tool_response>\n", after_result[] = "\n</tool_response>";
@@ -3055,11 +3062,16 @@ static rq_status encode_chat(
         return RQ_OUT_OF_MEMORY;
     }
     // Other prompts can share everything up to the control token that opens the first user
-    // turn. No merge crosses a control token, so its position is certain.
-    *out_shared_length = 0;
-    for (int i = 1; first && i < encoder.count && *out_shared_length == 0; i++)
+    // turn, or the turn after the last question. No merge crosses a control token, so these
+    // positions are certain, and content cannot contain one.
+    *out_branches = (Branches){0, 0};
+    for (int i = 1; first && i < encoder.count && out_branches->shared == 0; i++)
         if (encoder.tokens[i] == encoder.tokens[0])
-            *out_shared_length = (size_t)i;
+            out_branches->shared = (size_t)i;
+    size_t later_turns = header ? count - last_question : 0; // with that of the coming reply
+    for (int i = encoder.count - 1; i > 0 && later_turns > 0; i--)
+        if (encoder.tokens[i] == encoder.tokens[0] && --later_turns == 0)
+            out_branches->question = (size_t)i;
     *out_tokens = encoder.tokens;
     *out_count = (size_t)encoder.count;
     return RQ_OK;
@@ -3074,8 +3086,8 @@ rq_status rq_model_count_chat_tokens(
     if (!model)
         return RQ_INVALID_ARGUMENT;
     int *tokens = NULL;
-    size_t shared_length;
-    rq_status status = encode_chat(model, messages, count, &tokens, token_count, &shared_length);
+    Branches branches;
+    rq_status status = encode_chat(model, messages, count, &tokens, token_count, &branches);
     free(tokens);
     return status;
 }
@@ -3090,10 +3102,10 @@ rq_status rq_session_start_chat(
         return RQ_INVALID_ARGUMENT;
     int *tokens = NULL;
     size_t token_count = 0;
-    size_t shared_length = 0;
-    rq_status status = encode_chat(session->model, messages, count, &tokens, &token_count, &shared_length);
+    Branches branches = {0, 0};
+    rq_status status = encode_chat(session->model, messages, count, &tokens, &token_count, &branches);
     return status == RQ_OK
-        ? start_tokens(session, tokens, token_count, shared_length, max_new_tokens) : status;
+        ? start_tokens(session, tokens, token_count, branches, max_new_tokens) : status;
 }
 
 rq_status rq_session_get_progress(const rq_session *session, rq_progress *progress) {
@@ -3218,11 +3230,14 @@ rq_status rq_session_prefill(
             session->terminal_status = RQ_CANCELLED;
             return RQ_CANCELLED;
         }
-        // stop where a snapshot is due: after the shared part and before the last token
+        // stop where a snapshot is due: at both branches and before the last token
         size_t position = session->prefill_position, last = session->prompt_token_count - 1;
         size_t count = session->prompt_token_count - position;
-        if (position < session->shared_length && count > session->shared_length - position)
-            count = session->shared_length - position;
+        size_t shared = session->branches.shared, question = session->branches.question;
+        if (position < shared && count > shared - position)
+            count = shared - position;
+        else if (position < question && count > question - position)
+            count = question - position;
         else if (position < last && count > last - position)
             count = last - position;
         if (count > max_tokens - *processed_tokens)
@@ -3232,8 +3247,10 @@ rq_status rq_session_prefill(
         evaluate(session, session->prompt_tokens + position, (int)count, position == last);
         session->prefill_position += count;
         *processed_tokens += count;
-        if (session->position == session->shared_length)
+        if (session->position == shared)
             save_snapshot(session, SNAPSHOT_SHARED);
+        else if (session->position == question)
+            save_snapshot(session, SNAPSHOT_QUESTION);
         else if (session->position == last)
             save_snapshot(session, SNAPSHOT_PROMPT);
         if (cancel_flag_get(&session->cancel_requested)) {

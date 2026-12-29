@@ -242,6 +242,47 @@ static void test_reuse(rq_model *model, rq_session *session, rq_session *fresh, 
     CHECK(rq_session_reset(session) == RQ_OK);
 }
 
+/* Every question leaves the lead out of the replies before it, so that the conversation is no
+ * longer what was evaluated. Only the turn before may be read again, however long it is. */
+static void test_follow_up(int version) {
+    static Trace trace;
+    static const char reply_start[] = "<|im_start|>assistant\n<t>";
+    enum { QUESTIONS = 3, WITH_TOOL = 1 };
+    rq_message messages[2 * QUESTIONS + 3];
+    rq_model *model = NULL;
+    rq_session *session = NULL, *fresh = NULL;
+    size_t tail = 0;
+    CHECK(rq_model_open(path, 0, 1, &model) == RQ_OK);
+    if (!model) return;
+    CHECK(rq_session_create(model, 1, 0, 0.9f, &session) == RQ_OK);
+    CHECK(rq_session_create(model, 1, 0, 0.9f, &fresh) == RQ_OK);
+    CHECK(rq_model_count_tokens(model, reply_start, strlen(reply_start), NULL, 0, RQ_PROMPT_RAW, &tail) == RQ_OK);
+    for (int with_system = 0; with_system < 2; with_system++) {
+        size_t count = 0, end_of_question = 0, length = 0;
+        CHECK(rq_session_reset(session) == RQ_OK);
+        if (with_system) messages[count++] = message(RQ_ROLE_SYSTEM, "q");
+        for (int question = 0; question < QUESTIONS; question++) {
+            size_t taken;
+            messages[count++] = message(RQ_ROLE_USER, question % 2 ? "xy" : "x");
+            taken = run_both(session, fresh, messages, count, 2, 1 + (size_t)question, &trace);
+            /* without recurrent state the header of the reply is still the same */
+            CHECK(version == 1 || taken == end_of_question);
+            CHECK(taken >= end_of_question);
+            CHECK(rq_model_count_chat_tokens(model, messages, count, &length) == RQ_OK);
+            end_of_question = length - tail;
+            messages[count++] = message(RQ_ROLE_ASSISTANT, "ll");
+            if (question != WITH_TOOL) continue;
+            /* a tool loop goes on from its own last prompt, and keeps the way back */
+            messages[count++] = message(RQ_ROLE_TOOL, "z");
+            CHECK(run_both(session, fresh, messages, count, 2, 8, &trace) >= length - 1);
+            messages[count++] = message(RQ_ROLE_ASSISTANT, "ll");
+        }
+    }
+    CHECK(rq_session_destroy(session) == RQ_OK);
+    CHECK(rq_session_destroy(fresh) == RQ_OK);
+    CHECK(rq_model_close(model) == RQ_OK);
+}
+
 static size_t drafted(rq_session *session) {
     rq_progress progress = {sizeof(progress), 0, 0, 0, 0, 0};
     CHECK(rq_session_get_progress(session, &progress) == RQ_OK);
@@ -487,6 +528,7 @@ static void test_inference(int version) {
     test_chat(model, first);
     test_reuse(model, first, second, version);
     test_reply_lead();
+    test_follow_up(version);
     test_drafts(model, version);
     test_draft_arguments(first);
     CHECK(rq_session_destroy(first) == RQ_OK);

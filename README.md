@@ -75,7 +75,8 @@ and assistant messages are encoded as the tokens the model was trained with.
 
 A session keeps its evaluated tokens and reuses them when the next prompt starts the same
 way, with exactly the same results as a new session. This makes follow-up turns, tool loops
-and repeated system messages cheap; `rq_session_get_progress` reports `reused_tokens`. Call
+and repeated system messages cheap: a new question reads only the turn before it again, not
+the whole conversation. `rq_session_get_progress` reports `reused_tokens`. Call
 `rq_session_reset` to erase the previous conversation from memory.
 
 `rq_session_prefill` evaluates up to 8 tokens together. On four Cortex-A76 cores (RK3588S)

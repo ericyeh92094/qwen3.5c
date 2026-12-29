@@ -103,7 +103,9 @@ rq_status rq_session_reset(rq_session *session);
 /* Ends the previous prompt and drops a cancellation requested earlier. If the new prompt
  * starts with the same tokens, their evaluation is reused; the results are the same as
  * without. For models with recurrent state that works from the end of the previous sequence,
- * from just before the end of the previous prompt, and from the end of a system message.
+ * from just before the end of the previous prompt, from the end of its last question, which
+ * is where the next question of a conversation parts from it, and from the end of a system
+ * message.
  * RQ_CONTEXT_OVERFLOW means the prompt plus max_new_tokens does not fit.
  * Control tokens written in the prompt are interpreted; use rq_session_start_chat for
  * untrusted text. */
