@@ -1,0 +1,52 @@
+name: library
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Build and test library
+        run: |
+          cmake -S . -B build/library -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/library --config Release
+          ctest --test-dir build/library -C Release --output-on-failure
+      - name: Install and link C and C++ consumers
+        run: |
+          cmake --install build/library --config Release --prefix build/install
+          cmake -S tests/consumer -B build/consumer -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=${{ github.workspace }}/build/install
+          cmake --build build/consumer --config Release
+          ctest --test-dir build/consumer -C Release --output-on-failure
+      - name: Build CLI with make
+        if: runner.os != 'Windows'
+        run: make && make test
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Build CLI with MSVC
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: build_msvc.bat
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Compare with the pre-library engine
+        run: make compare-reference
+      - name: ASan and UBSan
+        run: make -B test CFLAGS="-g -fsanitize=address,undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=address,undefined"

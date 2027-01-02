@@ -1,0 +1,8 @@
+@PACKAGE_INIT@
+
+if(@RUNQ_OPENMP@)
+    include(CMakeFindDependencyMacro)
+    find_dependency(OpenMP COMPONENTS C)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/runqTargets.cmake")
+check_required_components(runq)

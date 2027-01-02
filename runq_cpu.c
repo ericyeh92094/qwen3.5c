@@ -759,7 +759,7 @@ float *forward(Transformer *transformer, int token, int pos, int compute_logits)
                 for (int d = 0; d < p->linear_value_head_dim; d++) {
                     float memory = 0.0f;
                     for (int i = 0; i < p->linear_key_head_dim; i++)
-                        memory += state[i * p->linear_value_head_dim + d] * k[i];
+                        memory += state[i * p->linear_value_head_dim + d] * decay * k[i];
                     float delta = (v[d] - memory) * beta;
                     float output = 0.0f;
                     for (int i = 0; i < p->linear_key_head_dim; i++) {

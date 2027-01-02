@@ -5,6 +5,10 @@
 # Build outputs
 /runq
 /runq-test
+/runq-library-test
+/runq-library.o
+/librunq.a
+/build/
 /runq.exe
 *.obj
 *.pdb

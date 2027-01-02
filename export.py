@@ -29,6 +29,9 @@ from jinja2 import Template
 # common utilities
 
 
+NO_TOKEN = 0xFFFFFFFF  # tells the runtime that the model has no BOS token
+
+
 def serialize_fp32(file, tensor):
     """writes one fp32 tensor to file that is open in wb mode"""
     d = tensor.detach().cpu().view(-1).to(torch.float32).numpy()
@@ -348,7 +351,7 @@ def model_export_qwen35(hf_path, filepath, group_size=64):
     tokenizer = AutoTokenizer.from_pretrained(hf_path)
     holder = type("TokenizerHolder", (), {
         "tokenizer": tokenizer,
-        "bos_token_id": getattr(tokenizer, "bos_token_id", 0) or 0,
+        "bos_token_id": NO_TOKEN if tokenizer.bos_token_id is None else tokenizer.bos_token_id,
         "eos_token_id": tokenizer.eos_token_id or 0,
     })()
     build_tokenizer(holder, filepath)
